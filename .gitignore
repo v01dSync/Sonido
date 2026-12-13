@@ -3,7 +3,16 @@ node_modules/
 dist/
 dist-ssr/
 .vite/
+.svelte-kit/
 *.local
+*.tsbuildinfo
+
+# Environment & signing secrets
+.env
+.env.*
+!.env.example
+.tauri/
+*.sig
 
 # Rust / Tauri build artifacts & CI release staging
 src-tauri/target/
@@ -11,6 +20,7 @@ src-tauri/gen/
 src-tauri/binaries/*.exe
 release-assets/
 release-notes.md
+latest.json
 
 # Logs, caches & OS files
 *.log
@@ -20,6 +30,8 @@ Thumbs.db
 desktop.ini
 *.tmp
 *.bak
+*.swp
+*~
 
 # IDE & editor files
 .vscode/*
