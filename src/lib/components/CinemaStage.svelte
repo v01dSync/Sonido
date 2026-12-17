@@ -44,7 +44,7 @@
     isPlaying,
     beat,
     bass,
-    spectrum,
+    spectrum: _spectrum = [],
     isFullscreen,
     showClock,
     oledDark,
@@ -62,6 +62,7 @@
 
   let settingsOpen = $state(false);
   let dockVisible = $state(true);
+  let showSideAlbum = $state(true);
   let clockStr = $state("");
   let dateStr = $state("");
 
@@ -452,50 +453,117 @@
   });
 
   // ---------------------------------------------------------------------------
-  // 3. MESSAGES ENGINE (video1 & video4 style: authentic iOS iMessage bubbles)
+  // 3. MESSAGES ENGINE (Verci word-by-word iMessage + Apple Maps lyric cards)
   // ---------------------------------------------------------------------------
   interface ChatBubbleItem {
     idx: number;
     line: LyricLine;
+    words: LyricWord[];
+    visibleWords: LyricWord[];
     side: "left" | "right";
     hasTail: boolean;
     tightTop: boolean;
-    showVoiceWave: boolean;
-    showLocationCard: boolean;
+    isMapCard: boolean;
+    mapVariant: "route" | "radar";
+    timestampLabel: string | null;
   }
 
   let chatTrackEl = $state<HTMLDivElement | null>(null);
   let chatOffsetY = $state(0);
   let prevTrackHeight = 0;
 
+  function resolveLineWords(line: LyricLine): LyricWord[] {
+    if (line.words.length > 1) {
+      return line.words;
+    }
+    const rawText = (line.words[0]?.text ?? line.text).trim();
+    if (!rawText) return [];
+    const tokens = rawText.split(/\s+/);
+    if (tokens.length <= 1) {
+      return [{ text: rawText, startMs: line.startMs, endMs: Math.max(line.startMs + 250, line.endMs) }];
+    }
+    const span = Math.max(tokens.length * 190, line.endMs - line.startMs);
+    const step = span / tokens.length;
+    return tokens.map((token, idx) => ({
+      text: token,
+      startMs: Math.round(line.startMs + idx * step),
+      endMs: Math.round(line.startMs + (idx + 1) * step),
+    }));
+  }
+
+  function formatMsgTimestamp(): string {
+    const now = new Date();
+    return now.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  }
+
   let visibleBubbles = $derived.by<ChatBubbleItem[]>(() => {
     if (activeLineIdx < 0) return [];
     const out: ChatBubbleItem[] = [];
     const maxIdx = Math.min(lines.length - 1, activeLineIdx);
+
     const sideFor = (i: number, text: string): "left" | "right" =>
-      i % 3 === 2 || (text.length <= 24 && i % 4 === 1) ? "right" : "left";
+      i % 4 === 2 || i % 4 === 3 || (text.length <= 20 && i % 5 === 1) ? "right" : "left";
+
+    const isMapIndex = (i: number): boolean => {
+      if (i === 0) return true;
+      const l = lines[i];
+      const prev = lines[i - 1];
+      const gapBefore = prev ? Math.max(0, l.startMs - prev.endMs) : 0;
+      return gapBefore > 4200 || (i >= 6 && i % 9 === 0);
+    };
+
+    let mapCount = 0;
+    const baseTime = formatMsgTimestamp();
 
     for (let i = 0; i <= maxIdx; i++) {
       const l = lines[i];
       if (!l) continue;
-      const side = sideFor(i, l.text);
-      const prevSide = i > 0 ? sideFor(i - 1, lines[i - 1].text) : null;
-      const nextSide = i < maxIdx ? sideFor(i + 1, lines[i + 1].text) : null;
+      const words = resolveLineWords(l);
+      const isLatest = i === activeLineIdx;
+      const visibleWords = isLatest
+        ? words.filter((w, wi) => effPos >= w.startMs - 20 || (wi === 0 && effPos >= l.startMs - 20))
+        : words;
+
+      if (isLatest && visibleWords.length === 0) {
+        continue;
+      }
+
+      const mapCard = isMapIndex(i);
+      const side: "left" | "right" = mapCard ? "left" : sideFor(i, l.text);
+      const prevMap = i > 0 ? isMapIndex(i - 1) : false;
+      const prevSide: "left" | "right" | null = i > 0 ? (prevMap ? "left" : sideFor(i - 1, lines[i - 1].text)) : null;
+
+      const hasNextRendered = i < maxIdx;
+      const nextMap = hasNextRendered ? isMapIndex(i + 1) : false;
+      const nextSide: "left" | "right" | null = hasNextRendered
+        ? (nextMap ? "left" : sideFor(i + 1, lines[i + 1].text))
+        : null;
+
       const gapBefore = i > 0 ? Math.max(0, l.startMs - lines[i - 1].endMs) : 0;
-      const showVoiceWave = i > 0 && i % 7 === 0;
-      const showLocationCard = i > 0 && (gapBefore > 4500 || i % 11 === 4);
+      const timestampLabel = i === 0 || gapBefore > 8000 ? baseTime : null;
+
+      const variant: "route" | "radar" = mapCount % 2 === 0 ? "route" : "radar";
+      if (mapCard) mapCount += 1;
+
       out.push({
         idx: i,
         line: l,
+        words,
+        visibleWords,
         side,
-        hasTail: nextSide !== side || i === maxIdx,
-        tightTop: prevSide === side && !showLocationCard,
-        showVoiceWave,
-        showLocationCard,
+        hasTail: !mapCard && (nextSide !== side || nextMap || i === maxIdx),
+        tightTop: !mapCard && !prevMap && prevSide === side && gapBefore < 1800,
+        isMapCard: mapCard,
+        mapVariant: variant,
+        timestampLabel,
       });
     }
     return out;
   });
+
+  let latestBubbleWordCount = $derived(
+    visibleBubbles.length > 0 ? visibleBubbles[visibleBubbles.length - 1].visibleWords.length : 0,
+  );
 
   let showTypingBubble = $derived.by(() => {
     if (!isPlaying || lines.length === 0) return false;
@@ -503,12 +571,13 @@
     const nextLine = lines[nextIdx];
     if (!nextLine) return false;
     const gap = nextLine.startMs - effPos;
-    return gap > 180 && gap < 1400;
+    return gap > 350 && gap < 1500;
   });
 
-  // Measure height growth synchronously on bubble insert and glide smoothly at 120fps
+  // Measure height growth synchronously on bubble or wrapped-word insert and glide smoothly at 120fps
   $effect.pre(() => {
     visibleBubbles.length;
+    latestBubbleWordCount;
     showTypingBubble;
     if (theme === "messages" && chatTrackEl) {
       prevTrackHeight = chatTrackEl.scrollHeight;
@@ -517,6 +586,7 @@
 
   $effect(() => {
     visibleBubbles.length;
+    latestBubbleWordCount;
     showTypingBubble;
     if (theme === "messages" && chatTrackEl) {
       const nextH = chatTrackEl.scrollHeight;
@@ -539,8 +609,8 @@
     const tickScroll = (now: number) => {
       const dt = Math.min(0.05, Math.max(0.001, (now - lastT) * 0.001));
       lastT = now;
-      if (Math.abs(chatOffsetY) > 0.2) {
-        chatOffsetY *= Math.exp(-9.5 * dt);
+      if (Math.abs(chatOffsetY) > 0.08) {
+        chatOffsetY *= Math.exp(-7.8 * dt);
       } else {
         chatOffsetY = 0;
       }
@@ -638,16 +708,17 @@
 <div
   class="cinema-root"
   class:oled-dark={oledDark}
+  class:messages-mode={theme === "messages"}
   class:code-light={theme === "code" && !codeIsDark}
   class:code-dark={theme === "code" && codeIsDark}
   style={`--v-c1: ${palette.hexes[0] ?? "#f5f5f7"}; --v-c2: ${palette.hexes[1] ?? "#c7c7cc"}`}
   onmousemove={() => (dockVisible = true)}
 >
-  <!-- Atmospheric wallpaper/album backdrop -->
+  <!-- Atmospheric wallpaper/album backdrop (controlled by Album Blur / Pure OLED) -->
   {#if !oledDark}
     <div
       class="cinema-bg-art"
-      style={`background-image: url("${coverUrl}"); opacity: ${0.26 + bass * 0.14}`}
+      style={`background-image: url("${coverUrl}"); opacity: ${(theme === "messages" ? 0.34 : 0.26) + bass * 0.14}`}
     ></div>
   {/if}
   <div class="cinema-vignette"></div>
@@ -692,16 +763,15 @@
       {/if}
     </div>
 
-  <!-- THEME 3: MESSAGES (iMessage bubbles + voice note + map card) -->
+  <!-- THEME 3: MESSAGES (Verci word-by-word iMessage + Apple Maps lyric cards) -->
   {:else if theme === "messages"}
     <div class="messages-stage">
-      {#if !oledDark}
-        <!-- Floating decorative polaroid & blurred card accents matching video1 / video4 -->
+      {#if showSideAlbum}
         <div
           class="floating-album-card"
-          style={`transform: translateY(${-beat * 8}px) rotate(-4deg)`}
+          style={`transform: translate3d(0, ${(-beat * 8).toFixed(2)}px, 0) rotate(-4deg)`}
         >
-          <img src={coverUrl} alt="" referrerpolicy="no-referrer" />
+          <img src={coverUrl} alt={track?.title ?? "Album cover"} referrerpolicy="no-referrer" />
           <div class="card-cap">
             <strong>{track?.title ?? "Sonido"}</strong>
             <span>{track?.artist ?? ""}</span>
@@ -716,9 +786,10 @@
           style={`transform: translate3d(0, ${chatOffsetY.toFixed(2)}px, 0)`}
         >
           {#if visibleBubbles.length === 0}
+            <div class="msg-timestamp"><strong>Today</strong> {formatMsgTimestamp()}</div>
             <div class="bubble-row left">
               <div class="msg-bubble left has-tail">
-                <span class="msg-word lit">{track ? `Listening to ${track.title}…` : "Waiting for music…"}</span>
+                <span class="msg-word settled">{track ? `Listening to ${track.title}…` : "Waiting for music…"}</span>
                 <svg class="ios-tail left" viewBox="0 0 24 18" width="24" height="18" aria-hidden="true">
                   <path d="M24,18 L24,0 L6,0 L6,6 C6,11.5 3.6,15.4 0,17.4 C4.4,18.2 8.4,16.8 10.5,14.8 C12.8,17.0 17.5,18 24,18 Z" fill="#262629" />
                 </svg>
@@ -727,63 +798,119 @@
           {:else}
             {#each visibleBubbles as item (item.idx)}
               {@const isLatest = item.idx === activeLineIdx}
-              <div class={`bubble-row ${item.side}`} class:tight-top={item.tightTop}>
-                {#if item.showLocationCard}
-                  <div class={`msg-map-card ${item.side}`}>
-                    <div class="map-route"></div>
-                    <div class="map-pin">📍</div>
-                    <div class="map-meta">
-                      <strong>{track?.album || "Live Session"}</strong>
-                      <span>{track?.artist ?? "Sonido"}</span>
-                    </div>
-                  </div>
-                {/if}
+              {#if item.timestampLabel}
+                <div class="msg-timestamp"><strong>Today</strong> {item.timestampLabel}</div>
+              {/if}
 
-                {#if item.showVoiceWave && isLatest}
-                  <div class={`msg-bubble ${item.side} voice-bubble`}>
-                    <span class="voice-play">▶</span>
-                    <div class="voice-bars">
-                      {#each Array(16) as _, bi}
-                        {@const mag = Math.max(0.2, spectrum[(bi * 2) % spectrum.length] ?? 0.35)}
-                        <span style={`height: ${Math.round(6 + mag * 18)}px`}></span>
-                      {/each}
-                    </div>
-                    <span class="voice-dur">0:0{Math.max(2, item.line.words.length)}</span>
-                  </div>
-                {/if}
-
-                <div
-                  class={`msg-bubble ${item.side}`}
-                  class:has-tail={item.hasTail}
-                  class:older={!isLatest}
-                >
-                  {#if item.line.words.length === 0}
-                    <span class="msg-word lit">{item.line.text}</span>
-                  {:else}
-                    {#each item.line.words as w, wi (wi)}
-                      {@const wp = isLatest ? wordSweepProgress(w, effPos) : 1}
-                      <span
-                        class="msg-word"
-                        class:lit={!isLatest || wp > 0.08}
-                        class:speaking={isLatest && wp > 0.05 && wp < 0.98}
-                      >
-                        {w.text}
+              {#if item.isMapCard}
+                <div class="bubble-row left">
+                  <div class="verci-map-card" class:older={!isLatest}>
+                    <div class="map-visual" class:is-radar={item.mapVariant === "radar"}>
+                      {#if item.mapVariant === "route"}
+                        <svg class="map-svg" viewBox="0 0 360 120" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+                          <rect width="360" height="120" fill="#1b2338" />
+                          <g fill="#232e4a" opacity="0.92">
+                            <rect x="14" y="10" width="44" height="28" rx="4" />
+                            <rect x="70" y="8" width="52" height="32" rx="4" />
+                            <rect x="136" y="14" width="60" height="24" rx="4" />
+                            <rect x="210" y="10" width="48" height="34" rx="4" />
+                            <rect x="272" y="14" width="68" height="28" rx="4" />
+                            <rect x="20" y="54" width="54" height="44" rx="4" />
+                            <rect x="88" y="52" width="48" height="36" rx="4" />
+                            <rect x="150" y="56" width="58" height="46" rx="4" />
+                            <rect x="224" y="54" width="50" height="42" rx="4" />
+                            <rect x="288" y="58" width="54" height="44" rx="4" />
+                          </g>
+                          <g stroke="#2d3b5c" stroke-width="2" fill="none" opacity="0.75">
+                            <path d="M0 44 H360 M0 98 H360 M64 0 V120 M142 0 V120 M216 0 V120 M280 0 V120" />
+                            <path d="M0 78 L360 32" stroke-width="1.5" opacity="0.45" />
+                          </g>
+                          <path
+                            d="M 46 72 L 90 80 L 122 68 L 154 76 L 194 66 L 236 78 L 284 62"
+                            fill="none"
+                            stroke="#0a84ff"
+                            stroke-width="10"
+                            stroke-linecap="round"
+                            stroke-linejoin="round"
+                            opacity="0.28"
+                          />
+                          <path
+                            d="M 46 72 L 90 80 L 122 68 L 154 76 L 194 66 L 236 78 L 284 62"
+                            fill="none"
+                            stroke="#1a8cff"
+                            stroke-width="5.5"
+                            stroke-linecap="round"
+                            stroke-linejoin="round"
+                          />
+                          <circle cx="240" cy="76" r="11" fill="rgba(10,132,255,0.28)" />
+                          <circle cx="240" cy="76" r="7.5" fill="#ffffff" />
+                          <circle cx="240" cy="76" r="4.5" fill="#0a84ff" />
+                          <g transform="translate(284, 58)">
+                            <ellipse cx="0" cy="4" rx="7" ry="3" fill="rgba(0,0,0,0.45)" />
+                            <path d="M0,0 C-7,-9 -12,-14 -12,-21 A12,12 0 1,1 12,-21 C12,-14 7,-9 0,0 Z" fill="#ff453a" />
+                            <circle cx="0" cy="-21" r="4.2" fill="#ffffff" />
+                          </g>
+                        </svg>
+                      {:else}
+                        <svg class="map-svg" viewBox="0 0 360 120" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+                          <rect width="360" height="120" fill="#111d42" />
+                          <path d="M136 16 Q168 4 196 22 Q216 44 196 74 Q170 92 146 72 Q122 48 136 16 Z" fill="#1f4d3f" opacity="0.72" />
+                          <path d="M150 28 Q170 20 184 34 Q194 52 178 68 Q162 76 150 60 Z" fill="#296652" opacity="0.78" />
+                          <circle cx="174" cy="54" r="42" fill="none" stroke="rgba(255,255,255,0.16)" stroke-width="1.2" />
+                          <circle cx="174" cy="54" r="30" fill="none" stroke="rgba(255,255,255,0.22)" stroke-width="1.2" />
+                          <circle cx="174" cy="54" r="18" fill="rgba(10,132,255,0.18)" />
+                          <path d="M174 54 L224 38 A52 52 0 0 1 224 70 Z" fill="rgba(10,132,255,0.26)" />
+                          <circle cx="174" cy="54" r="9.5" fill="#ffffff" />
+                          <circle cx="174" cy="54" r="6" fill="#0a84ff" />
+                        </svg>
+                      {/if}
+                      <span class="apple-maps-badge">
+                        <svg viewBox="0 0 14 17" width="10" height="12" fill="currentColor" aria-hidden="true">
+                          <path d="M11.6 9.1c0-2 1.6-3 1.7-3.1-.9-1.4-2.4-1.6-2.9-1.6-1.2-.1-2.4.7-3 .7-.6 0-1.6-.7-2.6-.7-1.3 0-2.6.8-3.3 2-1.4 2.4-.4 6 1 8 .7 1 1.5 2 2.5 2 1 0 1.4-.7 2.6-.7s1.5.7 2.6.7c1.1 0 1.8-.9 2.4-1.9.8-1.1 1.1-2.2 1.1-2.3 0 0-2.1-.8-2.1-3.1zM9.6 3.1c.6-.7 1-1.7.9-2.6-.8 0-1.8.6-2.4 1.3-.5.6-1 1.6-.8 2.5.9.1 1.8-.5 2.3-1.2z" />
+                        </svg>
+                        <span>Maps</span>
                       </span>
-                    {/each}
-                  {/if}
-                  {#if item.hasTail}
-                    {#if item.side === "left"}
-                      <svg class="ios-tail left" viewBox="0 0 24 18" width="24" height="18" aria-hidden="true">
-                        <path d="M24,18 L24,0 L6,0 L6,6 C6,11.5 3.6,15.4 0,17.4 C4.4,18.2 8.4,16.8 10.5,14.8 C12.8,17.0 17.5,18 24,18 Z" fill="#262629" />
-                      </svg>
-                    {:else}
-                      <svg class="ios-tail right" viewBox="0 0 24 18" width="24" height="18" aria-hidden="true">
-                        <path d="M0,18 L0,0 L18,0 L18,6 C18,11.5 20.4,15.4 24,17.4 C19.6,18.2 15.6,16.8 13.5,14.8 C11.2,17.0 6.5,18 0,18 Z" fill="#0a84ff" />
-                      </svg>
-                    {/if}
-                  {/if}
+                    </div>
+
+                    <div class="map-card-body">
+                      <div class="map-card-lyrics">
+                        {#each item.visibleWords as w, wi (`${item.idx}-${wi}`)}
+                          <span class="msg-word" class:settled={!isLatest}>{w.text}</span>
+                        {/each}
+                      </div>
+                      <div class="map-card-footer">
+                        <span class="map-nav-ico" aria-hidden="true">↱</span>
+                        <span>{track?.album ? `${track.album} · ${track.artist}` : (track?.artist || "Now Playing")}</span>
+                      </div>
+                    </div>
+                  </div>
                 </div>
-              </div>
+              {:else}
+                <div class={`bubble-row ${item.side}`} class:tight-top={item.tightTop}>
+                  <div
+                    class={`msg-bubble ${item.side}`}
+                    class:has-tail={item.hasTail}
+                    class:tight-top={item.tightTop}
+                    class:older={!isLatest}
+                  >
+                    {#each item.visibleWords as w, wi (`${item.idx}-${wi}`)}
+                      <span class="msg-word" class:settled={!isLatest}>{w.text}</span>
+                    {/each}
+
+                    {#if item.hasTail}
+                      {#if item.side === "left"}
+                        <svg class="ios-tail left" viewBox="0 0 24 18" width="24" height="18" aria-hidden="true">
+                          <path d="M24,18 L24,0 L6,0 L6,6 C6,11.5 3.6,15.4 0,17.4 C4.4,18.2 8.4,16.8 10.5,14.8 C12.8,17.0 17.5,18 24,18 Z" fill="#262629" />
+                        </svg>
+                      {:else}
+                        <svg class="ios-tail right" viewBox="0 0 24 18" width="24" height="18" aria-hidden="true">
+                          <path d="M0,18 L0,0 L18,0 L18,6 C18,11.5 20.4,15.4 24,17.4 C19.6,18.2 15.6,16.8 13.5,14.8 C11.2,17.0 6.5,18 0,18 Z" fill="#007aff" />
+                        </svg>
+                      {/if}
+                    {/if}
+                  </div>
+                </div>
+              {/if}
             {/each}
 
             {#if showTypingBubble}
@@ -871,11 +998,19 @@
           <button type="button" class="vp-chip" onclick={onExit}>Exit to Sonido</button>
         </div>
         <div class="vp-row">
-          <span>Backdrop</span>
-          <button type="button" class="vp-chip" onclick={onToggleOledDark}>
-            {oledDark ? "Pure OLED" : "Album Blur"}
+          <span>Album Blur</span>
+          <button type="button" class="vp-chip" class:active={!oledDark} onclick={onToggleOledDark}>
+            {oledDark ? "OFF (OLED Black)" : "ON"}
           </button>
         </div>
+        {#if theme === "messages"}
+          <div class="vp-row">
+            <span>Side Album Card</span>
+            <button type="button" class="vp-chip" class:active={showSideAlbum} onclick={() => (showSideAlbum = !showSideAlbum)}>
+              {showSideAlbum ? "ON" : "OFF"}
+            </button>
+          </div>
+        {/if}
         <div class="vp-row">
           <span>Lockscreen Clock</span>
           <button type="button" class="vp-chip" onclick={onToggleClock}>
@@ -1211,7 +1346,15 @@
     }
   }
 
-  /* ---- THEME 3: MESSAGES ---- */
+  /* ---- THEME 3: MESSAGES (Verci Apple Messages + Maps Lyric Cards) ---- */
+  .cinema-root.messages-mode.oled-dark {
+    background: #000000;
+  }
+
+  .cinema-root.messages-mode:not(.oled-dark) .cinema-vignette {
+    background: radial-gradient(circle at center, rgba(6, 7, 12, 0.36), rgba(3, 4, 8, 0.82));
+  }
+
   .messages-stage {
     position: relative;
     z-index: 3;
@@ -1220,30 +1363,33 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 72px 24px 96px;
+    padding: 58px 20px 88px;
   }
 
   .floating-album-card {
     position: absolute;
-    left: max(28px, 6%);
+    left: max(28px, 5%);
     top: 22%;
-    width: 168px;
-    padding: 10px 10px 14px;
-    border-radius: 16px;
-    background: rgba(255, 255, 255, 0.1);
-    backdrop-filter: blur(20px);
-    border: 1px solid rgba(255, 255, 255, 0.18);
-    box-shadow: 0 22px 50px rgba(0, 0, 0, 0.55);
-    transition: transform 0.12s ease-out;
+    width: 176px;
+    padding: 11px 11px 14px;
+    border-radius: 20px;
+    background: rgba(24, 26, 32, 0.56);
+    backdrop-filter: blur(26px) saturate(160%);
+    -webkit-backdrop-filter: blur(26px) saturate(160%);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    box-shadow: 0 24px 54px rgba(0, 0, 0, 0.58), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+    transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
     pointer-events: none;
+    will-change: transform;
   }
 
   .floating-album-card img {
     width: 100%;
     aspect-ratio: 1;
-    border-radius: 10px;
+    border-radius: 13px;
     object-fit: cover;
-    margin-bottom: 8px;
+    margin-bottom: 9px;
+    border: 1px solid rgba(255, 255, 255, 0.12);
   }
 
   .card-cap strong,
@@ -1255,16 +1401,17 @@
   }
 
   .card-cap strong {
-    font-size: 0.8rem;
+    font-size: 0.84rem;
+    font-weight: 700;
     color: #ffffff;
   }
 
   .card-cap span {
-    font-size: 0.7rem;
-    color: rgba(255, 255, 255, 0.65);
+    font-size: 0.72rem;
+    color: rgba(255, 255, 255, 0.68);
   }
 
-  @media (max-width: 960px) {
+  @media (max-width: 1040px) {
     .floating-album-card {
       display: none;
     }
@@ -1272,11 +1419,11 @@
 
   .chat-viewport {
     position: relative;
-    width: min(560px, 92%);
-    height: min(440px, 100%);
+    width: min(560px, 94%);
+    height: min(560px, 100%);
     overflow: hidden;
-    mask-image: linear-gradient(to bottom, transparent 0%, rgba(0, 0, 0, 0.78) 10%, black 18%, black 100%);
-    -webkit-mask-image: linear-gradient(to bottom, transparent 0%, rgba(0, 0, 0, 0.78) 10%, black 18%, black 100%);
+    mask-image: linear-gradient(to bottom, transparent 0%, rgba(0, 0, 0, 0.55) 14%, black 30%, black 100%);
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0%, rgba(0, 0, 0, 0.55) 14%, black 30%, black 100%);
   }
 
   .chat-track {
@@ -1286,16 +1433,30 @@
     bottom: 0;
     display: flex;
     flex-direction: column;
-    padding: 8px 14px 10px;
+    padding: 12px 14px 12px;
     will-change: transform;
+  }
+
+  .msg-timestamp {
+    align-self: center;
+    margin: 14px 0 6px;
+    font-size: 0.74rem;
+    font-weight: 500;
+    color: #98989f;
+    letter-spacing: -0.01em;
+  }
+
+  .msg-timestamp strong {
+    font-weight: 700;
+    color: #aeaeb2;
   }
 
   .bubble-row {
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 5px;
     width: 100%;
-    margin-top: 12px;
+    margin-top: 13px;
   }
 
   .bubble-row.tight-top {
@@ -1312,28 +1473,29 @@
 
   .msg-bubble {
     position: relative;
-    max-width: 78%;
-    padding: 9px 15px;
-    border-radius: 19px;
-    font-family: "SF Pro Text", "SF Pro Display", -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI Variable Text", "Helvetica Neue", Arial, sans-serif;
-    font-size: 1.07rem;
-    font-weight: 450;
-    line-height: 1.3;
-    letter-spacing: -0.022em;
-    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    max-width: 82%;
+    padding: 11px 18px;
+    border-radius: 24px;
+    font-family: "SF Pro Rounded", "SF Pro Display", "Nunito", "Inter", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+    font-size: 1.22rem;
+    font-weight: 700;
+    line-height: 1.26;
+    letter-spacing: -0.018em;
     -webkit-font-smoothing: antialiased;
     display: flex;
     flex-wrap: wrap;
-    gap: 0 0.25em;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
-    animation: iosBubbleIn 0.34s cubic-bezier(0.22, 1, 0.36, 1) both;
-    transition: opacity 0.28s ease;
+    align-items: baseline;
+    gap: 0 0.28em;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.34);
+    animation: verciBubbleIn 0.36s cubic-bezier(0.16, 1, 0.3, 1) both;
+    transition: opacity 0.3s ease;
+    will-change: transform, opacity;
   }
 
-  @keyframes iosBubbleIn {
+  @keyframes verciBubbleIn {
     from {
       opacity: 0;
-      transform: translate3d(0, 16px, 0) scale(0.95);
+      transform: translate3d(0, 16px, 0) scale(0.94);
     }
     to {
       opacity: 1;
@@ -1341,16 +1503,46 @@
     }
   }
 
+  @keyframes verciWordPop {
+    from {
+      opacity: 0;
+      transform: translate3d(0, 5px, 0) scale(1.11);
+      filter: blur(2.5px);
+    }
+    to {
+      opacity: 1;
+      transform: translate3d(0, 0, 0) scale(1);
+      filter: blur(0);
+    }
+  }
+
   .msg-bubble.left {
     align-self: flex-start;
-    background: #262629;
+    background: rgba(38, 38, 42, 0.88);
+    backdrop-filter: blur(20px);
+    -webkit-backdrop-filter: blur(20px);
     color: #ffffff;
   }
 
   .msg-bubble.right {
     align-self: flex-end;
-    background: #0a84ff;
+    background: linear-gradient(180deg, #168aff 0%, #007aff 100%);
     color: #ffffff;
+  }
+
+  .oled-dark .msg-bubble.left {
+    background: #262629;
+    backdrop-filter: none;
+  }
+
+  .msg-bubble.left.tight-top:not(.has-tail) {
+    border-top-left-radius: 17px;
+    border-bottom-left-radius: 17px;
+  }
+
+  .msg-bubble.right.tight-top:not(.has-tail) {
+    border-top-right-radius: 17px;
+    border-bottom-right-radius: 17px;
   }
 
   .ios-tail {
@@ -1369,127 +1561,128 @@
   }
 
   .msg-bubble.older {
-    opacity: 0.94;
+    opacity: 0.96;
   }
 
   .msg-word {
     position: relative;
     z-index: 1;
+    display: inline-block;
     color: #ffffff;
-    opacity: 0.48;
-    transition: opacity 0.14s ease-out, transform 0.16s ease-out;
+    transform-origin: center bottom;
+    animation: verciWordPop 0.28s cubic-bezier(0.16, 1, 0.3, 1) both;
+    will-change: transform, opacity, filter;
   }
 
-  .msg-word.lit {
+  .msg-word.settled {
+    animation: none;
     opacity: 1;
-    color: #ffffff;
+    will-change: auto;
   }
 
-  .msg-word.speaking {
-    transform: translateY(-0.5px);
-  }
-
-  .msg-map-card {
-    width: 270px;
-    padding: 12px 14px;
-    border-radius: 18px;
-    background: rgba(22, 26, 36, 0.9);
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    position: relative;
+  /* Apple Maps Rich Lyric Card */
+  .verci-map-card {
+    width: min(384px, 88%);
+    border-radius: 24px;
     overflow: hidden;
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    animation: iosBubbleIn 0.34s cubic-bezier(0.22, 1, 0.36, 1) both;
+    background: rgba(28, 28, 32, 0.92);
+    backdrop-filter: blur(22px);
+    -webkit-backdrop-filter: blur(22px);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    box-shadow: 0 18px 42px rgba(0, 0, 0, 0.56);
+    animation: verciBubbleIn 0.38s cubic-bezier(0.16, 1, 0.3, 1) both;
+    transition: opacity 0.3s ease;
   }
 
-  .msg-map-card.right {
-    align-self: flex-end;
+  .oled-dark .verci-map-card {
+    background: #1c1c1e;
+    backdrop-filter: none;
   }
 
-  .msg-map-card.left {
-    align-self: flex-start;
+  .verci-map-card.older {
+    opacity: 0.95;
   }
 
-  .map-route {
+  .map-visual {
+    position: relative;
+    width: 100%;
+    height: 122px;
+    overflow: hidden;
+    background: #141c30;
+  }
+
+  .map-svg {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+
+  .apple-maps-badge {
     position: absolute;
-    inset: 0;
-    background:
-      linear-gradient(25deg, transparent 42%, rgba(10, 132, 255, 0.35) 45%, transparent 48%),
-      radial-gradient(rgba(255, 255, 255, 0.08) 1px, transparent 1px);
-    background-size: 100% 100%, 14px 14px;
+    left: 12px;
+    bottom: 9px;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-family: "SF Pro Rounded", "SF Pro Display", "Nunito", "Inter", -apple-system, BlinkMacSystemFont, sans-serif;
+    font-size: 0.78rem;
+    font-weight: 700;
+    color: rgba(255, 255, 255, 0.9);
+    text-shadow: 0 1px 4px rgba(0, 0, 0, 0.7);
     pointer-events: none;
   }
 
-  .map-pin {
-    font-size: 1.25rem;
-    position: relative;
-    z-index: 1;
+  .map-card-body {
+    padding: 13px 18px 15px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
   }
 
-  .map-meta {
-    position: relative;
-    z-index: 1;
-    min-width: 0;
+  .map-card-lyrics {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 2px 0.28em;
+    font-family: "SF Pro Rounded", "SF Pro Display", "Nunito", "Inter", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+    font-size: 1.24rem;
+    font-weight: 800;
+    line-height: 1.22;
+    letter-spacing: -0.02em;
+    color: #ffffff;
   }
 
-  .map-meta strong,
-  .map-meta span {
-    display: block;
+  .map-card-footer {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 0.76rem;
+    font-weight: 500;
+    color: #8e8e93;
+  }
+
+  .map-nav-ico {
+    display: inline-grid;
+    place-items: center;
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    background: rgba(255, 255, 255, 0.14);
+    color: #c7c7cc;
+    font-size: 0.64rem;
+    line-height: 1;
+    flex-shrink: 0;
+  }
+
+  .map-card-footer span:last-child {
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
 
-  .map-meta strong {
-    font-size: 0.78rem;
-    color: #ffffff;
-  }
-
-  .map-meta span {
-    font-size: 0.68rem;
-    color: rgba(255, 255, 255, 0.6);
-  }
-
-  .voice-bubble {
-    align-items: center;
-    gap: 10px;
-    padding: 9px 14px;
-    color: #ffffff;
-  }
-
-  .voice-play {
-    width: 24px;
-    height: 24px;
-    border-radius: 50%;
-    background: rgba(255, 255, 255, 0.22);
-    display: grid;
-    place-items: center;
-    font-size: 0.68rem;
-  }
-
-  .voice-bars {
-    display: flex;
-    align-items: center;
-    gap: 3px;
-    height: 24px;
-  }
-
-  .voice-bars span {
-    width: 3px;
-    border-radius: 99px;
-    background: rgba(255, 255, 255, 0.88);
-    transition: height 0.06s linear;
-  }
-
-  .voice-dur {
-    font-size: 0.72rem;
-    opacity: 0.78;
-  }
-
   .typing-bubble {
     gap: 5px;
-    padding: 12px 16px;
+    padding: 13px 17px;
   }
 
   .typing-bubble span {
@@ -1587,6 +1780,13 @@
   .vp-chip:hover {
     background: rgba(255, 255, 255, 0.22);
     border-color: rgba(255, 255, 255, 0.30);
+  }
+
+  .vp-chip.active {
+    background: rgba(255, 255, 255, 0.94);
+    border-color: transparent;
+    color: #090a0d;
+    font-weight: 600;
   }
 
   .cinema-dock {
