@@ -195,7 +195,7 @@ Sonido is built on top of great open-source foundations:
 
 ## License & Disclaimer
 
-Licensed under the [GNU General Public License v3.0](LICENSE).
+Licensed under the [Sonido Source-Available License](LICENSE) (**All Rights Reserved**). See [CONTRIBUTING.md](CONTRIBUTING.md) for Beta collaborator & Pull Request terms.
 
 Sonido is a non-commercial desktop client developed for personal and educational use.
 
