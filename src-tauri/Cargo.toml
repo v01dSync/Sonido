@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Sonido — Native Rust + Tauri music player with ambient visuals & synced lyrics"
 authors = ["Sonido"]
 edition = "2021"
+license-file = "../LICENSE"
 
 [lib]
 name = "sonido_lib"
