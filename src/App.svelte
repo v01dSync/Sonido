@@ -59,6 +59,7 @@
     setLyricsConfig,
     setPlaying,
     setSpotifyClientId,
+    setUiVisibility,
     setVolume,
     stopPlayback,
     subscribeAudioFrames,
@@ -1009,16 +1010,29 @@
 
   async function handleSeekCommit(e: Event) {
     const target = Number((e.target as HTMLInputElement).value);
-    isSeeking = false;
-    const snap = await seekTo(target);
-    applySnapshot(snap);
+    isSeeking = true;
+    positionMs = target;
+    try {
+      const snap = await seekTo(target);
+      applySnapshot(snap);
+    } catch {
+      // Preserve current playback position when stream cannot seek yet
+    } finally {
+      isSeeking = false;
+    }
   }
 
   async function handleSeekCommitMs(targetMs: number) {
-    isSeeking = false;
+    isSeeking = true;
     positionMs = targetMs;
-    const snap = await seekTo(targetMs);
-    applySnapshot(snap);
+    try {
+      const snap = await seekTo(targetMs);
+      applySnapshot(snap);
+    } catch {
+      // Preserve current playback position when stream cannot seek yet
+    } finally {
+      isSeeking = false;
+    }
   }
 
   async function refreshAudioDevices() {
@@ -1082,11 +1096,19 @@
   async function jumpToLyricLine(startMs: number) {
     if (!currentTrack || lyrics?.syncMode === "plain") return;
     const target = Math.max(0, startMs + lyricsConfig.offsetMs);
+    isSeeking = true;
+    positionMs = target;
     lastFramePosMs = target;
     lastFramePerf = performance.now();
     smoothPosMs = target;
-    const snap = await seekTo(target);
-    applySnapshot(snap);
+    try {
+      const snap = await seekTo(target);
+      applySnapshot(snap);
+    } catch {
+      // Ignore non-fatal seek error without jumping tracks
+    } finally {
+      isSeeking = false;
+    }
   }
 
   function openCinemaStage(theme?: CinemaTheme) {
@@ -1332,7 +1354,8 @@
       if (frame.durationMs > 0) {
         durationMs = frame.durationMs;
       }
-      const visualReactive = activeTab === "stage" || activeTab === "lyrics" || cinemaOpen;
+      const visualReactive =
+        !document.hidden && (activeTab === "stage" || activeTab === "lyrics" || cinemaOpen);
       if (visualReactive) {
         subBass = frame.subBass;
         bass = frame.bass;
@@ -1531,8 +1554,26 @@
       }
     };
 
+    const syncVisibility = () => {
+      const visible = !document.hidden;
+      const focused = document.hasFocus();
+      void setUiVisibility(focused, visible).catch(() => {});
+      if (!visible && lyricsRafId) {
+        cancelAnimationFrame(lyricsRafId);
+        lyricsRafId = 0;
+      } else if (visible && isPlaying && (activeTab === "lyrics" || activeTab === "stage" || cinemaOpen) && !lyricsRafId) {
+        lastFramePosMs = positionMs;
+        lastFramePerf = performance.now();
+        lyricsRafId = requestAnimationFrame(tickLyricsClock);
+      }
+    };
+    syncVisibility();
+
     window.addEventListener("keydown", onKeyDown, true);
     window.addEventListener("keyup", onKeyUp, true);
+    window.addEventListener("focus", syncVisibility);
+    window.addEventListener("blur", syncVisibility);
+    document.addEventListener("visibilitychange", syncVisibility);
 
     return () => {
       disposed = true;
@@ -1540,6 +1581,9 @@
       window.clearInterval(endCheckTimer);
       window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("keyup", onKeyUp, true);
+      window.removeEventListener("focus", syncVisibility);
+      window.removeEventListener("blur", syncVisibility);
+      document.removeEventListener("visibilitychange", syncVisibility);
       if (lyricsRafId) cancelAnimationFrame(lyricsRafId);
       unlistenPromise.then((u) => u());
       unlistenDropPromise.then((u) => u());

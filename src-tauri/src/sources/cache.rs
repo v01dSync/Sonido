@@ -159,15 +159,19 @@ pub struct ProgressiveMediaSource {
     reader: File,
     opened_final: bool,
     pos: u64,
+    seek_enabled: Arc<AtomicBool>,
 }
 
 impl ProgressiveMediaSource {
+    /// Returns the finalized cache destination path (never the partial `.part` staging path).
     pub fn final_path(&self) -> PathBuf {
-        if self.dl.finalized.load(Ordering::Acquire) && self.dl.final_path.is_file() {
-            self.dl.final_path.clone()
-        } else {
-            self.dl.part_path.clone()
-        }
+        self.dl.final_path.clone()
+    }
+
+    /// Shared flag kept `false` while Symphonia probes headers so `isomp4` starts immediately
+    /// without scanning to EOF, then enabled once playback starts so forward/backward seeks work.
+    pub fn seek_enabled_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.seek_enabled)
     }
 
     fn new(dl: Arc<DownloadState>) -> Result<Self, String> {
@@ -184,6 +188,7 @@ impl ProgressiveMediaSource {
             reader,
             opened_final,
             pos: 0,
+            seek_enabled: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -285,9 +290,7 @@ impl Seek for ProgressiveMediaSource {
         }
 
         let target_u64 = target as u64;
-        if target_u64 > 0 {
-            self.ensure_available(target_u64)?;
-        }
+        self.ensure_available(target_u64)?;
         let new_pos = self.reader.seek(SeekFrom::Start(target_u64))?;
         self.pos = new_pos;
         Ok(new_pos)
@@ -295,14 +298,24 @@ impl Seek for ProgressiveMediaSource {
 }
 
 impl MediaSource for ProgressiveMediaSource {
-    // Report unseekable while streaming so symphonia isomp4 plays immediately from byte 0
-    // without seeking to EOF during probe. Once cached, SeekMs switches to the disk file.
+    // Report unseekable during initial Symphonia probe so isomp4 starts from byte 0 without
+    // scanning to EOF; once opened, seek_enabled flips true so backward/forward seeks work
+    // directly via ensure_available() instead of failing with out-of-bounds packet errors.
     fn is_seekable(&self) -> bool {
-        false
+        self.seek_enabled.load(Ordering::Acquire)
     }
 
     fn byte_len(&self) -> Option<u64> {
-        None
+        if !self.seek_enabled.load(Ordering::Acquire) {
+            return None;
+        }
+        self.dl.total_len().or_else(|| {
+            if self.dl.finished.load(Ordering::Acquire) {
+                Some(self.dl.downloaded.load(Ordering::Acquire))
+            } else {
+                None
+            }
+        })
     }
 }
 

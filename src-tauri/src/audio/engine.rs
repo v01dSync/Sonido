@@ -31,8 +31,127 @@ use crate::audio::dsp::{
 use crate::audio::fft::FftAnalyzer;
 use crate::models::{AudioDeviceInfo, AudioFrame, PlaybackSnapshot, TrackInfo};
 
-const RING_SECONDS: usize = 2;
+const RING_SECONDS: usize = 6;
 const FFT_RING_SAMPLES: usize = 16384;
+
+#[cfg(target_os = "windows")]
+mod win_rt {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+
+    const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+    const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
+    const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
+    const PROCESS_POWER_THROTTLING: u32 = 4;
+    const THREAD_POWER_THROTTLING: u32 = 4;
+    const EXECUTION_SPEED_MASK: u32 = 0x1;
+
+    #[repr(C)]
+    struct PowerThrottlingState {
+        version: u32,
+        control_mask: u32,
+        state_mask: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn GetCurrentThread() -> *mut c_void;
+        fn SetPriorityClass(h_process: *mut c_void, dw_priority_class: u32) -> i32;
+        fn SetThreadPriority(h_thread: *mut c_void, n_priority: i32) -> i32;
+        fn SetProcessInformation(
+            h_process: *mut c_void,
+            process_information_class: u32,
+            process_information: *const PowerThrottlingState,
+            process_information_size: u32,
+        ) -> i32;
+        fn SetThreadInformation(
+            h_thread: *mut c_void,
+            thread_information_class: u32,
+            thread_information: *const PowerThrottlingState,
+            thread_information_size: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "winmm")]
+    extern "system" {
+        fn timeBeginPeriod(u_period: u32) -> u32;
+    }
+
+    #[link(name = "avrt")]
+    extern "system" {
+        fn AvSetMmThreadCharacteristicsW(task_name: *const u16, task_index: *mut u32)
+            -> *mut c_void;
+    }
+
+    /// Prevents Windows 11 Efficiency Mode / EcoQoS and background timer coalescing
+    /// from throttling audio playback when Sonido is minimized or unfocused.
+    pub fn init_process_realtime_audio() {
+        let state = PowerThrottlingState {
+            version: 1,
+            control_mask: EXECUTION_SPEED_MASK,
+            state_mask: 0,
+        };
+        unsafe {
+            let proc_handle = GetCurrentProcess();
+            let _ = SetPriorityClass(proc_handle, ABOVE_NORMAL_PRIORITY_CLASS);
+            let _ = SetProcessInformation(
+                proc_handle,
+                PROCESS_POWER_THROTTLING,
+                &state,
+                size_of::<PowerThrottlingState>() as u32,
+            );
+            let _ = timeBeginPeriod(1);
+        }
+    }
+
+    pub fn boost_decoder_thread() {
+        let state = PowerThrottlingState {
+            version: 1,
+            control_mask: EXECUTION_SPEED_MASK,
+            state_mask: 0,
+        };
+        unsafe {
+            let th = GetCurrentThread();
+            let _ = SetThreadInformation(
+                th,
+                THREAD_POWER_THROTTLING,
+                &state,
+                size_of::<PowerThrottlingState>() as u32,
+            );
+            let _ = SetThreadPriority(th, THREAD_PRIORITY_ABOVE_NORMAL);
+        }
+    }
+
+    pub fn boost_audio_callback_thread() {
+        let mut task_name: Vec<u16> = "Pro Audio".encode_utf16().collect();
+        task_name.push(0);
+        let mut task_idx: u32 = 0;
+        let state = PowerThrottlingState {
+            version: 1,
+            control_mask: EXECUTION_SPEED_MASK,
+            state_mask: 0,
+        };
+        unsafe {
+            let th = GetCurrentThread();
+            let _ = SetThreadInformation(
+                th,
+                THREAD_POWER_THROTTLING,
+                &state,
+                size_of::<PowerThrottlingState>() as u32,
+            );
+            let _ = AvSetMmThreadCharacteristicsW(task_name.as_ptr(), &mut task_idx);
+            let _ = SetThreadPriority(th, THREAD_PRIORITY_TIME_CRITICAL);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod win_rt {
+    pub fn init_process_realtime_audio() {}
+    pub fn boost_decoder_thread() {}
+    pub fn boost_audio_callback_thread() {}
+}
 
 enum EngineCommand {
     LoadFile {
@@ -45,6 +164,7 @@ enum EngineCommand {
         source: Box<dyn MediaSource>,
         ext: String,
         fallback_path: Option<PathBuf>,
+        seek_enabled: Option<Arc<AtomicBool>>,
         track: TrackInfo,
         autoplay: bool,
         ack: mpsc::SyncSender<Result<(), String>>,
@@ -73,6 +193,10 @@ pub struct SharedAudioState {
     pub sample_rate: AtomicU32,
     pub audio_quality: Mutex<Option<String>>,
     pub current_track: Mutex<Option<TrackInfo>>,
+    pub current_track_id: Mutex<Option<String>>,
+    pub track_seq: AtomicU64,
+    pub ui_focused: AtomicBool,
+    pub ui_visible: AtomicBool,
     pub playback_error: Mutex<Option<String>>,
     pub stream_broken: AtomicBool,
     pub active_device_name: Mutex<String>,
@@ -81,6 +205,17 @@ pub struct SharedAudioState {
 }
 
 impl SharedAudioState {
+    pub fn set_current_track_meta(&self, track: Option<TrackInfo>) {
+        let id = track.as_ref().map(|t| t.id.clone());
+        if let Ok(mut guard) = self.current_track.lock() {
+            *guard = track;
+        }
+        if let Ok(mut guard) = self.current_track_id.lock() {
+            *guard = id;
+        }
+        self.track_seq.fetch_add(1, Ordering::Release);
+    }
+
     pub fn position_ms(&self) -> u64 {
         let base = self.seek_base_ms.load(Ordering::Relaxed);
         let frames = self.frames_played.load(Ordering::Relaxed);
@@ -135,6 +270,8 @@ unsafe impl Sync for AudioEngine {}
 
 impl AudioEngine {
     pub fn new() -> Result<Self, String> {
+        win_rt::init_process_realtime_audio();
+
         let host = cpal::default_host();
         let device = host
             .default_output_device()
@@ -158,6 +295,10 @@ impl AudioEngine {
             sample_rate: AtomicU32::new(sample_rate),
             audio_quality: Mutex::new(None),
             current_track: Mutex::new(None),
+            current_track_id: Mutex::new(None),
+            track_seq: AtomicU64::new(0),
+            ui_focused: AtomicBool::new(true),
+            ui_visible: AtomicBool::new(true),
             playback_error: Mutex::new(None),
             stream_broken: AtomicBool::new(false),
             active_device_name: Mutex::new(device_name),
@@ -345,6 +486,15 @@ impl AudioEngine {
         }
     }
 
+    pub fn set_ui_visibility(&self, focused: bool, visible: bool) {
+        self.shared.ui_focused.store(focused, Ordering::Relaxed);
+        self.shared.ui_visible.store(visible, Ordering::Relaxed);
+    }
+
+    pub fn set_ui_focused(&self, focused: bool) {
+        self.shared.ui_focused.store(focused, Ordering::Relaxed);
+    }
+
     pub fn load_and_play_file(&self, path: PathBuf, track: TrackInfo) -> Result<PlaybackSnapshot, String> {
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
         self.cmd_tx
@@ -366,6 +516,7 @@ impl AudioEngine {
         source: Box<dyn MediaSource>,
         ext: String,
         fallback_path: Option<PathBuf>,
+        seek_enabled: Option<Arc<AtomicBool>>,
         track: TrackInfo,
     ) -> Result<PlaybackSnapshot, String> {
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
@@ -374,6 +525,7 @@ impl AudioEngine {
                 source,
                 ext,
                 fallback_path,
+                seek_enabled,
                 track,
                 autoplay: true,
                 ack: ack_tx,
@@ -448,9 +600,7 @@ impl AudioEngine {
             .duration_ms
             .store(next_track.duration_ms, Ordering::Relaxed);
         self.shared.decoder_finished.store(false, Ordering::Relaxed);
-        if let Ok(mut guard) = self.shared.current_track.lock() {
-            *guard = Some(next_track);
-        }
+        self.shared.set_current_track_meta(Some(next_track));
         if let Ok(mut guard) = self.shared.playback_error.lock() {
             *guard = None;
         }
@@ -551,10 +701,17 @@ where
         err_shared.stream_broken.store(true, Ordering::Relaxed);
     };
 
+    let mut thread_boosted = false;
+
     device
         .build_output_stream(
             config,
             move |output: &mut [T], _| {
+                if !thread_boosted {
+                    thread_boosted = true;
+                    win_rt::boost_audio_callback_thread();
+                }
+
                 let Ok(mut p) = pipe.try_lock() else {
                     for sample in output.iter_mut() {
                         *sample = T::from_sample(0.0);
@@ -648,6 +805,7 @@ enum ActiveSource {
 
 struct FileSourceState {
     path: Option<PathBuf>,
+    probed_duration_ms: u64,
     format: Box<dyn symphonia::core::formats::FormatReader>,
     decoder: Box<dyn symphonia::core::codecs::Decoder>,
     track_id: u32,
@@ -803,13 +961,14 @@ impl StereoResampler {
 fn open_file_source(path: &PathBuf, out_sample_rate: u32) -> Result<(FileSourceState, u64), String> {
     let file = File::open(path).map_err(|e| format!("Failed to open audio file: {e}"))?;
     let ext = path.extension().and_then(|e| e.to_str());
-    open_media_source(Box::new(file), Some(path.clone()), ext, out_sample_rate)
+    open_media_source(Box::new(file), Some(path.clone()), ext, None, out_sample_rate)
 }
 
 fn open_media_source(
     source: Box<dyn MediaSource>,
     path: Option<PathBuf>,
     ext_hint: Option<&str>,
+    seek_enabled: Option<&Arc<AtomicBool>>,
     out_sample_rate: u32,
 ) -> Result<(FileSourceState, u64), String> {
     let mss = MediaSourceStream::new(source, Default::default());
@@ -822,6 +981,10 @@ fn open_media_source(
     let probed = symphonia::default::get_probe()
         .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
         .map_err(|e| format!("Unsupported or invalid audio format: {e}"))?;
+
+    if let Some(flag) = seek_enabled {
+        flag.store(true, Ordering::Release);
+    }
 
     let format = probed.format;
     let track = format
@@ -847,6 +1010,7 @@ fn open_media_source(
     let (codec_name, is_lossless) = describe_symphonia_codec(codec_params.codec, ext_hint);
     let state = FileSourceState {
         path,
+        probed_duration_ms: duration_ms,
         format,
         decoder,
         track_id,
@@ -879,6 +1043,7 @@ fn decoder_thread_loop(
     mut swap_prod: HeapProd<HeapCons<f32>>,
     _initial_sample_rate: u32,
 ) {
+    win_rt::boost_decoder_thread();
     let mut source = ActiveSource::None;
     let mut current_sr = shared.sample_rate.load(Ordering::Relaxed).max(1);
     let mut rb_prod = fresh_ring_buffer(current_sr, &mut swap_prod);
@@ -935,9 +1100,7 @@ fn decoder_thread_loop(
                             if let Ok(mut guard) = shared.audio_quality.lock() {
                                 *guard = Some(quality);
                             }
-                            if let Ok(mut guard) = shared.current_track.lock() {
-                                *guard = Some(track);
-                            }
+                            shared.set_current_track_meta(Some(track));
                             if let Ok(mut guard) = shared.playback_error.lock() {
                                 *guard = None;
                             }
@@ -958,11 +1121,18 @@ fn decoder_thread_loop(
                     source: media_src,
                     ext,
                     fallback_path,
+                    seek_enabled,
                     mut track,
                     autoplay,
                     ack,
                 } => {
-                    match open_media_source(media_src, fallback_path, Some(ext.as_str()), out_sample_rate) {
+                    match open_media_source(
+                        media_src,
+                        fallback_path,
+                        Some(ext.as_str()),
+                        seek_enabled.as_ref(),
+                        out_sample_rate,
+                    ) {
                         Ok((file_state, probed_dur)) => {
                             if track.duration_ms == 0 && probed_dur > 0 {
                                 track.duration_ms = probed_dur;
@@ -975,9 +1145,7 @@ fn decoder_thread_loop(
                             if let Ok(mut guard) = shared.audio_quality.lock() {
                                 *guard = Some(quality);
                             }
-                            if let Ok(mut guard) = shared.current_track.lock() {
-                                *guard = Some(track);
-                            }
+                            shared.set_current_track_meta(Some(track));
                             if let Ok(mut guard) = shared.playback_error.lock() {
                                 *guard = None;
                             }
@@ -1026,52 +1194,67 @@ fn decoder_thread_loop(
                 }
                 EngineCommand::SeekMs { target_ms, ack } => {
                     let dur = shared.duration_ms.load(Ordering::Relaxed);
-                    let clamped_ms = if dur > 0 { target_ms.min(dur) } else { target_ms };
+                    let mut seek_res: Result<(), String> = Ok(());
+                    let mut final_ms = if dur > 0 { target_ms.min(dur) } else { target_ms };
                     match &mut source {
                         ActiveSource::File(ref mut fs) => {
-                            let secs = clamped_ms / 1000;
-                            let frac = (clamped_ms % 1000) as f64 / 1000.0;
+                            // Keep seeks strictly inside the decoded audio range so clicking the
+                            // far right of the seek bar or the final lyric line never jumps past EOF.
+                            let max_ms = match (dur, fs.probed_duration_ms) {
+                                (d, p) if d > 500 && p > 500 => d.min(p).saturating_sub(250),
+                                (d, 0) if d > 500 => d.saturating_sub(250),
+                                (0, p) if p > 500 => p.saturating_sub(250),
+                                _ => final_ms,
+                            };
+                            final_ms = final_ms.min(max_ms);
+                            let secs = final_ms / 1000;
+                            let frac = (final_ms % 1000) as f64 / 1000.0;
                             let seek_to = SeekTo::Time {
                                 time: Time::new(secs, frac),
                                 track_id: Some(fs.track_id),
                             };
-                            if fs.format.seek(SeekMode::Accurate, seek_to).is_err() {
-                                // If opened as an unseekable progressive stream and full cached file is now ready, reopen and seek
-                                if let Some(ref local_path) = fs.path {
-                                    if local_path.is_file() {
-                                        if let Ok((mut reopened, _)) = open_file_source(local_path, out_sample_rate) {
-                                            let retry_seek = SeekTo::Time {
-                                                time: Time::new(secs, frac),
-                                                track_id: Some(reopened.track_id),
-                                            };
-                                            let _ = reopened.format.seek(SeekMode::Accurate, retry_seek);
+                            let mut did_seek = fs.format.seek(SeekMode::Accurate, seek_to).is_ok();
+                            if did_seek {
+                                fs.decoder.reset();
+                            } else if let Some(ref local_path) = fs.path {
+                                // Only switch to the finalized disk cache file (never a partial .part)
+                                if local_path.is_file() {
+                                    if let Ok((mut reopened, _)) = open_file_source(local_path, out_sample_rate) {
+                                        let retry_seek = SeekTo::Time {
+                                            time: Time::new(secs, frac),
+                                            track_id: Some(reopened.track_id),
+                                        };
+                                        if reopened.format.seek(SeekMode::Accurate, retry_seek).is_ok() {
                                             reopened.decoder.reset();
                                             **fs = reopened;
+                                            did_seek = true;
                                         }
                                     }
                                 }
-                            } else {
-                                fs.decoder.reset();
                             }
-                            fs.resampler.reset();
-                            fs.pending_stereo.clear();
-                            fs.pending_offset = 0;
-                            shared.frames_played.store(0, Ordering::Relaxed);
-                            shared.seek_base_ms.store(clamped_ms, Ordering::Relaxed);
-                            shared.decoder_finished.store(false, Ordering::Relaxed);
-                            rb_prod = fresh_ring_buffer(out_sample_rate, &mut swap_prod);
+                            if did_seek {
+                                fs.resampler.reset();
+                                fs.pending_stereo.clear();
+                                fs.pending_offset = 0;
+                                shared.frames_played.store(0, Ordering::Relaxed);
+                                shared.seek_base_ms.store(final_ms, Ordering::Relaxed);
+                                shared.decoder_finished.store(false, Ordering::Relaxed);
+                                rb_prod = fresh_ring_buffer(out_sample_rate, &mut swap_prod);
+                            } else {
+                                seek_res = Err(String::from("Seek is not ready for this stream yet"));
+                            }
                         }
                         ActiveSource::Demo(ref mut demo) => {
                             demo.sample_idx =
-                                clamped_ms.saturating_mul(demo.device_sample_rate as u64) / 1000;
+                                final_ms.saturating_mul(demo.device_sample_rate as u64) / 1000;
                             shared.frames_played.store(0, Ordering::Relaxed);
-                            shared.seek_base_ms.store(clamped_ms, Ordering::Relaxed);
+                            shared.seek_base_ms.store(final_ms, Ordering::Relaxed);
                             shared.decoder_finished.store(false, Ordering::Relaxed);
                             rb_prod = fresh_ring_buffer(out_sample_rate, &mut swap_prod);
                         }
                         ActiveSource::None => {}
                     }
-                    let _ = ack.send(Ok(()));
+                    let _ = ack.send(seek_res);
                     continue;
                 }
                 EngineCommand::Stop => {
@@ -1094,9 +1277,9 @@ fn decoder_thread_loop(
             continue;
         }
 
-        // Fill ring buffer while it has plenty of space
-        if rb_prod.vacant_len() < 1024 {
-            thread::sleep(Duration::from_millis(8));
+        // Keep the 6-second ring buffer generously topped up; only sleep when near full
+        if rb_prod.vacant_len() < 4096 {
+            thread::sleep(Duration::from_millis(6));
             continue;
         }
 
@@ -1201,6 +1384,9 @@ fn decoder_thread_loop(
                                 shared.decoder_finished.store(true, Ordering::Relaxed);
                             }
                         }
+                    }
+                    Err(SymphoniaError::ResetRequired) => {
+                        fs.decoder.reset();
                     }
                     Err(SymphoniaError::IoError(err))
                         if err.kind() == std::io::ErrorKind::Interrupted =>
@@ -1324,11 +1510,91 @@ mod tests {
         let full = std::fs::read(&test_path).unwrap();
         let prefix = full[..262_144.min(full.len())].to_vec();
         let src = Box::new(PrefixOnlyReader { data: prefix, pos: 0 });
-        let (mut fs, _dur) = open_media_source(src, None, Some("m4a"), 48_000)
+        let (mut fs, _dur) = open_media_source(src, None, Some("m4a"), None, 48_000)
             .expect("should probe M4A using only first 256KB!");
         let pkt = fs.format.next_packet().expect("should read first audio packet");
         let decoded = fs.decoder.decode(&pkt).expect("should decode first audio frame");
         assert!(decoded.frames() > 0);
+    }
+
+    #[test]
+    fn progressive_stream_seeks_backward_after_probe_without_eof() {
+        // Test dynamic seekability flip after probe (simulating ProgressiveMediaSource)
+        let mut wav_bytes = Vec::<u8>::new();
+        let sample_rate = 44_100u32;
+        let frames = 44_100u32; // 1.0 second
+        let data_bytes = frames * 4;
+        wav_bytes.extend_from_slice(b"RIFF");
+        wav_bytes.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav_bytes.extend_from_slice(b"WAVEfmt ");
+        wav_bytes.extend_from_slice(&16u32.to_le_bytes());
+        wav_bytes.extend_from_slice(&1u16.to_le_bytes());
+        wav_bytes.extend_from_slice(&2u16.to_le_bytes());
+        wav_bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        wav_bytes.extend_from_slice(&(sample_rate * 4).to_le_bytes());
+        wav_bytes.extend_from_slice(&4u16.to_le_bytes());
+        wav_bytes.extend_from_slice(&16u16.to_le_bytes());
+        wav_bytes.extend_from_slice(b"data");
+        wav_bytes.extend_from_slice(&data_bytes.to_le_bytes());
+        for _ in 0..(frames * 2) {
+            wav_bytes.extend_from_slice(&1000i16.to_le_bytes());
+        }
+
+        struct ToggleSeekReader {
+            cursor: std::io::Cursor<Vec<u8>>,
+            seek_enabled: Arc<AtomicBool>,
+        }
+        impl std::io::Read for ToggleSeekReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.cursor.read(buf)
+            }
+        }
+        impl std::io::Seek for ToggleSeekReader {
+            fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+                self.cursor.seek(pos)
+            }
+        }
+        impl symphonia::core::io::MediaSource for ToggleSeekReader {
+            fn is_seekable(&self) -> bool {
+                self.seek_enabled.load(Ordering::Acquire)
+            }
+            fn byte_len(&self) -> Option<u64> {
+                if self.seek_enabled.load(Ordering::Acquire) {
+                    Some(self.cursor.get_ref().len() as u64)
+                } else {
+                    None
+                }
+            }
+        }
+
+        let seek_flag = Arc::new(AtomicBool::new(false));
+        let src = Box::new(ToggleSeekReader {
+            cursor: std::io::Cursor::new(wav_bytes),
+            seek_enabled: Arc::clone(&seek_flag),
+        });
+        let (mut fs, dur_ms) = open_media_source(src, None, Some("wav"), Some(&seek_flag), 48_000)
+            .expect("open toggle-seekable wav");
+        assert!(seek_flag.load(Ordering::Acquire), "probe should enable seeking after opening");
+        assert!((980..=1020).contains(&dur_ms));
+
+        // Read several packets forward, then seek backward and decode without error
+        for _ in 0..4 {
+            let pkt = fs.format.next_packet().expect("packet before seek");
+            let _ = fs.decoder.decode(&pkt).expect("decode before seek");
+        }
+        fs.format
+            .seek(
+                SeekMode::Accurate,
+                SeekTo::Time {
+                    time: Time::new(0, 0.1),
+                    track_id: Some(fs.track_id),
+                },
+            )
+            .expect("backward seek should succeed");
+        fs.decoder.reset();
+        let pkt_after = fs.format.next_packet().expect("packet after backward seek");
+        let decoded_after = fs.decoder.decode(&pkt_after).expect("decode after backward seek");
+        assert!(decoded_after.frames() > 0);
     }
 
     #[test]
@@ -1347,14 +1613,16 @@ mod tests {
 }
 
 fn send_audio_frame(
-    channel_slot: &Arc<Mutex<Option<Channel<AudioFrame>>>>,
+    channel_slot: Option<&Arc<Mutex<Option<Channel<AudioFrame>>>>>,
     glow_slot: &Arc<Mutex<Option<Channel<AudioFrame>>>>,
     lyrics_slot: &Arc<Mutex<Option<Channel<AudioFrame>>>>,
     frame: &AudioFrame,
 ) {
-    if let Ok(guard) = channel_slot.lock() {
-        if let Some(ch) = guard.as_ref() {
-            let _ = ch.send(frame.clone());
+    if let Some(slot) = channel_slot {
+        if let Ok(guard) = slot.lock() {
+            if let Some(ch) = guard.as_ref() {
+                let _ = ch.send(frame.clone());
+            }
         }
     }
     if let Ok(guard) = glow_slot.lock() {
@@ -1379,12 +1647,73 @@ fn fft_broadcaster_loop(
     let mut analyzer = FftAnalyzer::new();
     let mut scratch = [0.0_f32; 2048];
     let mut was_playing = false;
+    let mut cached_track_seq = u64::MAX;
+    let mut cached_track_id: Option<String> = None;
 
     loop {
-        thread::sleep(Duration::from_millis(16)); // ~60 Hz
+        let visible = shared.ui_visible.load(Ordering::Relaxed);
+        let focused = shared.ui_focused.load(Ordering::Relaxed);
+        let has_overlays = glow_slot.lock().ok().map(|g| g.is_some()).unwrap_or(false)
+            || lyrics_slot.lock().ok().map(|g| g.is_some()).unwrap_or(false);
+
+        let sleep_ms = if visible && (focused || has_overlays) {
+            16 // Full 60Hz when active or overlays visible
+        } else if visible {
+            33 // 30Hz when visible side-by-side without focus
+        } else if has_overlays {
+            16 // Overlays still active while main minimized
+        } else {
+            250 // 4Hz lightweight position heartbeat when main hidden & no overlays
+        };
+
+        thread::sleep(Duration::from_millis(sleep_ms));
+
+        let seq = shared.track_seq.load(Ordering::Acquire);
+        if seq != cached_track_seq {
+            cached_track_seq = seq;
+            cached_track_id = shared.current_track_id.lock().ok().and_then(|g| g.clone());
+        }
 
         let is_playing = shared.is_playing.load(Ordering::Relaxed);
-        let popped = fft_cons.pop_slice(&mut scratch);
+
+        // Drain FFT ring buffer continuously so old audio never piles up
+        let mut popped = 0_usize;
+        loop {
+            let n = fft_cons.pop_slice(&mut scratch);
+            if n == 0 {
+                break;
+            }
+            popped = n;
+            if n < scratch.len() {
+                break;
+            }
+        }
+
+        // Skip FFT + heavy spectrum IPC for main window when minimized/hidden without overlays
+        if !visible && !has_overlays {
+            if is_playing || was_playing {
+                was_playing = is_playing;
+                let frame = AudioFrame {
+                    track_id: cached_track_id.clone(),
+                    position_ms: shared.position_ms(),
+                    duration_ms: shared.duration_ms.load(Ordering::Relaxed),
+                    is_playing,
+                    sub_bass: 0.0,
+                    bass: 0.0,
+                    mid: 0.0,
+                    high: 0.0,
+                    energy: 0.0,
+                    beat: 0.0,
+                    spectrum: Vec::new(),
+                };
+                if let Ok(guard) = channel_slot.lock() {
+                    if let Some(ch) = guard.as_ref() {
+                        let _ = ch.send(frame);
+                    }
+                }
+            }
+            continue;
+        }
 
         if is_playing && popped >= 2 {
             let even_len = popped - (popped % 2);
@@ -1393,13 +1722,8 @@ fn fft_broadcaster_loop(
             let metrics = analyzer.compute(sr);
             was_playing = true;
 
-            let track_id = shared
-                .current_track
-                .lock()
-                .ok()
-                .and_then(|g| g.as_ref().map(|t| t.id.clone()));
             let frame = AudioFrame {
-                track_id,
+                track_id: cached_track_id.clone(),
                 position_ms: shared.position_ms(),
                 duration_ms: shared.duration_ms.load(Ordering::Relaxed),
                 is_playing: true,
@@ -1411,7 +1735,12 @@ fn fft_broadcaster_loop(
                 beat: metrics.beat,
                 spectrum: metrics.spectrum,
             };
-            send_audio_frame(&channel_slot, &glow_slot, &lyrics_slot, &frame);
+            send_audio_frame(
+                if visible { Some(&channel_slot) } else { None },
+                &glow_slot,
+                &lyrics_slot,
+                &frame,
+            );
         } else if !is_playing && was_playing {
             // Send a couple of decay frames then go completely idle (0 IPC overhead when paused)
             analyzer.decay();
@@ -1419,13 +1748,8 @@ fn fft_broadcaster_loop(
             if metrics.energy < 0.01 {
                 was_playing = false;
             }
-            let track_id = shared
-                .current_track
-                .lock()
-                .ok()
-                .and_then(|g| g.as_ref().map(|t| t.id.clone()));
             let frame = AudioFrame {
-                track_id,
+                track_id: cached_track_id.clone(),
                 position_ms: shared.position_ms(),
                 duration_ms: shared.duration_ms.load(Ordering::Relaxed),
                 is_playing: false,
@@ -1437,7 +1761,7 @@ fn fft_broadcaster_loop(
                 beat: metrics.beat,
                 spectrum: metrics.spectrum,
             };
-            send_audio_frame(&channel_slot, &glow_slot, &lyrics_slot, &frame);
+            send_audio_frame(Some(&channel_slot), &glow_slot, &lyrics_slot, &frame);
         }
     }
 }

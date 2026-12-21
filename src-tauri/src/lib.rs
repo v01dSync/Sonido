@@ -131,6 +131,11 @@ fn subscribe_lyrics_frames(state: State<'_, AppState>, channel: Channel<AudioFra
 }
 
 #[tauri::command]
+fn set_ui_visibility(state: State<'_, AppState>, focused: bool, visible: bool) {
+    state.engine.set_ui_visibility(focused, visible);
+}
+
+#[tauri::command]
 fn get_current_lyrics(state: State<'_, AppState>) -> Option<LyricsTrack> {
     state
         .current_lyrics
@@ -992,6 +997,7 @@ async fn play_track(
         StreamPlayTarget::Progressive(prog_source) => {
             track.cached = state.cache.is_track_downloaded(&track);
             let final_path = prog_source.final_path();
+            let seek_enabled = prog_source.seek_enabled_handle();
             spawn_palette_refresh(app.clone(), &state, track.clone());
             spawn_lyrics_refresh(app, &state, track.clone());
             state.media.update_metadata(&track);
@@ -1000,6 +1006,7 @@ async fn play_track(
                 Box::new(prog_source),
                 resolved.ext,
                 Some(final_path),
+                Some(seek_enabled),
                 track,
             )?;
             state.media.update_playback(snap.is_playing, snap.position_ms);
@@ -1313,7 +1320,7 @@ pub fn run() {
             let app_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 loop {
-                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
                     reassert_glow_topmost(&app_handle);
                 }
             });
@@ -1337,21 +1344,19 @@ pub fn run() {
                             let _ = sp_login.close();
                         }
                     }
-                    WindowEvent::Focused(_) => {
+                    WindowEvent::Focused(focused) => {
                         let app_handle = window.app_handle().clone();
-                        reassert_glow_topmost(&app_handle);
-                        tauri::async_runtime::spawn(async move {
-                            for delay_ms in [60u64, 180, 420] {
-                                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-                                reassert_glow_topmost(&app_handle);
-                            }
-                        });
+                        app_handle.state::<AppState>().engine.set_ui_focused(*focused);
+                        if app_handle.get_webview_window(GLOW_WINDOW_LABEL).is_some() {
+                            reassert_glow_topmost(&app_handle);
+                        }
                     }
                     _ => {}
                 }
             }
         })
         .invoke_handler(tauri::generate_handler![
+            set_ui_visibility,
             subscribe_audio_frames,
             subscribe_glow_frames,
             subscribe_lyrics_frames,

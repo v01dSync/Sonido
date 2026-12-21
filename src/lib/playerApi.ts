@@ -270,3 +270,7 @@ export async function pickAndImportAutoeqFile(): Promise<EqStateResponse | null>
 export function importAutoeqText(text: string, name?: string): Promise<EqStateResponse> {
   return invoke<EqStateResponse>("import_autoeq_text", { text, name: name ?? null });
 }
+
+export function setUiVisibility(focused: boolean, visible: boolean): Promise<void> {
+  return invoke<void>("set_ui_visibility", { focused, visible });
+}
