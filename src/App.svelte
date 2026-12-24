@@ -30,6 +30,7 @@
     getDownloadedTracks,
     getEqState,
     getGlowConfig,
+    getLosslessStatus,
     getLyricsConfig,
     getMonitors,
     getPlaybackState,
@@ -56,6 +57,7 @@
     setDownloadConfig,
     setEqConfig,
     setGlowConfig,
+    setLosslessConfig,
     setLyricsConfig,
     setPlaying,
     setSpotifyClientId,
@@ -63,6 +65,7 @@
     setVolume,
     stopPlayback,
     subscribeAudioFrames,
+    testLosslessConnection,
     syncAccountsLibrary,
     togglePlayPause,
   } from "./lib/playerApi";
@@ -88,6 +91,7 @@
     EqConfig,
     EqStateResponse,
     GlowConfig,
+    LosslessAddonStatus,
     LyricsConfig,
     LyricsTrack,
     MonitorInfo,
@@ -150,6 +154,8 @@
 
   let resolverStatus = $state<ResolverStatus | null>(null);
   let discordRpcStatus = $state<DiscordRpcStatus | null>(null);
+  let losslessStatus = $state<LosslessAddonStatus | null>(null);
+  let isTestingLossless = $state(false);
   let appUpdate = $state<AppUpdateState>({
     currentVersion: "0.1.0",
     phase: "idle",
@@ -703,6 +709,41 @@
       discordRpcStatus = await setDiscordRpcConfig(config);
     } catch (e) {
       errorMsg = String(e);
+    }
+  }
+
+  async function refreshLosslessStatus() {
+    try {
+      losslessStatus = await getLosslessStatus();
+    } catch {
+      // Ignore non-fatal status check
+    }
+  }
+
+  async function handleSetLosslessConfig(params: {
+    enabled: boolean;
+    endpointUrl: string;
+    accessToken?: string;
+    clearToken?: boolean;
+    preferredQuality?: "hi_res" | "lossless";
+  }) {
+    try {
+      losslessStatus = await setLosslessConfig(params);
+      await refreshResolverStatus();
+    } catch (e) {
+      errorMsg = String(e);
+    }
+  }
+
+  async function handleTestLosslessConnection() {
+    isTestingLossless = true;
+    try {
+      losslessStatus = await testLosslessConnection();
+      await refreshResolverStatus();
+    } catch (e) {
+      errorMsg = String(e);
+    } finally {
+      isTestingLossless = false;
     }
   }
 
@@ -1403,12 +1444,14 @@
     }).catch(() => {});
     refreshDownloadsState();
     refreshDiscordRpcStatus();
+    refreshLosslessStatus();
 
     const unlistenDownloadsPromise = listen<ResolverStatus>(
       "sonido://downloads-updated",
       () => {
         refreshDownloadsState();
     refreshDiscordRpcStatus();
+    refreshLosslessStatus();
       },
     );
 
@@ -1460,6 +1503,7 @@
                   if (promoted) {
                     refreshDownloadsState();
     refreshDiscordRpcStatus();
+    refreshLosslessStatus();
                   }
                 })
                 .catch(() => {});
@@ -2532,6 +2576,8 @@
           {preferredDevice}
           {resolverStatus}
           {discordRpcStatus}
+          {losslessStatus}
+          {isTestingLossless}
           {appUpdate}
           {eqState}
           {accountsLibrary}
@@ -2545,6 +2591,8 @@
           onSetDownloadConfig={handleSetDownloadConfig}
           onSetDiscordRpcConfig={handleSetDiscordRpcConfig}
           onRefreshDiscordRpcStatus={refreshDiscordRpcStatus}
+          onSetLosslessConfig={handleSetLosslessConfig}
+          onTestLosslessConnection={handleTestLosslessConnection}
           onCheckUpdate={() => runAppUpdate(false)}
           onUpdateEqConfig={handleUpdateEqConfig}
           onSelectEqPreset={handleSelectEqPreset}

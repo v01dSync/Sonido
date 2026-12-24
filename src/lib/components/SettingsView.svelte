@@ -7,6 +7,7 @@
     DiscordRpcStatus,
     EqConfig,
     EqStateResponse,
+    LosslessAddonStatus,
     ResolverStatus,
     SyncedLibraryPayload,
   } from "../types";
@@ -18,6 +19,8 @@
     preferredDevice: string | null;
     resolverStatus: ResolverStatus | null;
     discordRpcStatus: DiscordRpcStatus | null;
+    losslessStatus: LosslessAddonStatus | null;
+    isTestingLossless: boolean;
     appUpdate: AppUpdateState;
     eqState: EqStateResponse;
     accountsLibrary: SyncedLibraryPayload;
@@ -31,6 +34,14 @@
     onSetDownloadConfig: (maxBytes?: number, autoCachePlays?: number) => Promise<void>;
     onSetDiscordRpcConfig: (config: DiscordRpcConfig) => Promise<void>;
     onRefreshDiscordRpcStatus: () => void;
+    onSetLosslessConfig: (params: {
+      enabled: boolean;
+      endpointUrl: string;
+      accessToken?: string;
+      clearToken?: boolean;
+      preferredQuality?: "hi_res" | "lossless";
+    }) => Promise<void>;
+    onTestLosslessConnection: () => Promise<void>;
     onCheckUpdate: () => Promise<void>;
     onUpdateEqConfig: (config: EqConfig) => void;
     onSelectEqPreset: (preset: string) => void;
@@ -56,6 +67,8 @@
     preferredDevice,
     resolverStatus,
     discordRpcStatus,
+    losslessStatus,
+    isTestingLossless,
     appUpdate,
     eqState,
     accountsLibrary,
@@ -69,6 +82,8 @@
     onSetDownloadConfig,
     onSetDiscordRpcConfig,
     onRefreshDiscordRpcStatus,
+    onSetLosslessConfig,
+    onTestLosslessConnection,
     onCheckUpdate,
     onUpdateEqConfig,
     onSelectEqPreset,
@@ -119,6 +134,48 @@
   let customSizeInput = $state("");
   let customSizeUnit = $state<"MB" | "GB">("GB");
   let customPlaysInput = $state("");
+  let losslessUrlInput = $state("");
+  let losslessTokenInput = $state("");
+  let losslessUrlDirty = $state(false);
+
+  const activeLossless = $derived<LosslessAddonStatus>(
+    losslessStatus ?? {
+      enabled: false,
+      endpointUrl: "",
+      hasToken: false,
+      preferredQuality: "hi_res",
+      connected: false,
+      protocol: null,
+      providerName: null,
+      lastStatus: null,
+      lastError: null,
+    },
+  );
+
+  $effect(() => {
+    if (!losslessUrlDirty && activeLossless.endpointUrl !== losslessUrlInput) {
+      losslessUrlInput = activeLossless.endpointUrl;
+    }
+  });
+
+  async function saveLosslessSettings(nextEnabled?: boolean, nextQuality?: "hi_res" | "lossless", clearToken = false) {
+    await onSetLosslessConfig({
+      enabled: nextEnabled ?? activeLossless.enabled,
+      endpointUrl: losslessUrlInput.trim(),
+      accessToken: losslessTokenInput.trim() || undefined,
+      clearToken,
+      preferredQuality: nextQuality ?? activeLossless.preferredQuality,
+    });
+    losslessUrlDirty = false;
+    if (clearToken || losslessTokenInput.trim()) {
+      losslessTokenInput = "";
+    }
+  }
+
+  async function handleSaveAndTestLossless() {
+    await saveLosslessSettings(true);
+    await onTestLosslessConnection();
+  }
 
   const activeDiscordCfg = $derived<DiscordRpcConfig>(
     discordRpcStatus?.config ?? {
@@ -916,6 +973,126 @@
           </div>
         </div>
       </div>
+    </div>
+
+    <!-- Lossless Audio Endpoint (Priority #2) -->
+    <div class="glass-card span-wide">
+      <div class="card-top">
+        <div>
+          <div class="eq-title-row">
+            <h3>Lossless Audio (Priority #2)</h3>
+            <span
+              class="eq-badge"
+              class:active={Boolean(activeLossless.enabled && activeLossless.connected)}
+            >
+              {#if !activeLossless.enabled}
+                DISABLED
+              {:else if activeLossless.connected}
+                {activeLossless.providerName ? activeLossless.providerName.toUpperCase() : "CONNECTED"}
+              {:else if activeLossless.lastError}
+                ERROR
+              {:else if activeLossless.endpointUrl}
+                CONFIGURED
+              {:else}
+                NOT SET
+              {/if}
+            </span>
+          </div>
+          <p>
+            Configure a self-hosted <code>Sonido-Lossless</code> or unencrypted HTTP Lossless Addon (<code>/manifest.json</code>). Automatically falls back to YouTube Music (Priority #3) when unmatched or offline.
+          </p>
+        </div>
+        <button
+          type="button"
+          class="ios-switch"
+          class:on={activeLossless.enabled}
+          aria-label="Toggle Lossless Audio Priority #2"
+          aria-pressed={activeLossless.enabled}
+          onclick={() => saveLosslessSettings(!activeLossless.enabled)}
+        >
+          <span class="knob"></span>
+        </button>
+      </div>
+
+      <div class="lossless-form">
+        <label class="lossless-field">
+          <span class="dl-label">Endpoint URL</span>
+          <input
+            type="url"
+            class="glass-input"
+            placeholder="http://127.0.0.1:8787 or https://your-lossless-host"
+            bind:value={losslessUrlInput}
+            oninput={() => (losslessUrlDirty = true)}
+            onkeydown={(e) => e.key === "Enter" && handleSaveAndTestLossless()}
+          />
+        </label>
+
+        <label class="lossless-field">
+          <span class="dl-label">Access Token (DPAPI-encrypted on Windows)</span>
+          <input
+            type="password"
+            class="glass-input"
+            placeholder={activeLossless.hasToken ? "Token saved — paste new token to replace" : "Optional Bearer token"}
+            bind:value={losslessTokenInput}
+            onkeydown={(e) => e.key === "Enter" && handleSaveAndTestLossless()}
+          />
+        </label>
+      </div>
+
+      <div class="dl-settings-rows">
+        <div class="dl-setting-group">
+          <span class="dl-label">Preferred Quality</span>
+          <div class="dl-pills">
+            <button
+              type="button"
+              class="dl-pill"
+              class:active={activeLossless.preferredQuality === "hi_res"}
+              onclick={() => saveLosslessSettings(undefined, "hi_res")}
+            >
+              Hi-Res (24-bit)
+            </button>
+            <button
+              type="button"
+              class="dl-pill"
+              class:active={activeLossless.preferredQuality === "lossless"}
+              onclick={() => saveLosslessSettings(undefined, "lossless")}
+            >
+              Lossless (16-bit)
+            </button>
+          </div>
+        </div>
+
+        <div class="dl-setting-group">
+          <div class="dl-pills">
+            <button type="button" class="glass-btn" onclick={() => saveLosslessSettings()}>
+              Save
+            </button>
+            <button
+              type="button"
+              class="glass-btn primary"
+              disabled={isTestingLossless || !losslessUrlInput.trim()}
+              onclick={handleSaveAndTestLossless}
+            >
+              {isTestingLossless ? "Testing..." : "Save & Test Connection"}
+            </button>
+            {#if activeLossless.hasToken}
+              <button type="button" class="glass-btn" onclick={() => saveLosslessSettings(undefined, undefined, true)}>
+                Clear Token
+              </button>
+            {/if}
+          </div>
+        </div>
+      </div>
+
+      {#if activeLossless.lastError}
+        <p class="dl-hint update-err">{activeLossless.lastError}</p>
+      {:else if activeLossless.lastStatus}
+        <p class="dl-hint">{activeLossless.lastStatus}</p>
+      {:else}
+        <p class="dl-hint">
+          Check the Now Playing codec badge during playback: true lossless shows <code>FLAC · 16-bit / 44.1 kHz (Lossless)</code> or <code>24-bit / 96.0 kHz (Lossless Hi-Res)</code>.
+        </p>
+      {/if}
     </div>
 
     <!-- Downloads & Offline Storage -->
@@ -1883,5 +2060,32 @@
 
   .update-err {
     color: #f87171;
+  }
+
+  .lossless-form {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 12px;
+  }
+
+  .lossless-field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .glass-input {
+    width: 100%;
+    padding: 9px 12px;
+    border-radius: 12px;
+    border: 1px solid var(--glass-border);
+    background: var(--bg-glass-pill);
+    color: var(--text-primary);
+    font-size: 0.82rem;
+    outline: none;
+  }
+
+  .glass-input:focus {
+    border-color: var(--glass-border-strong);
   }
 </style>

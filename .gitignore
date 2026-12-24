@@ -38,8 +38,13 @@ desktop.ini
 !.vscode/extensions.json
 .idea/
 
-# Local runtime cache / database
+# Local runtime cache / database / encrypted session stores
 .sonido-cache/
 *.db
 *.db-shm
 *.db-wal
+*.dat
+*.part
+
+# Local reference files
+reference/

@@ -3062,19 +3062,30 @@ fn parse_mm_ss_ms(raw: &str) -> Option<u64> {
 // Encrypted Disk Store (Windows DPAPI + fallback) & Crypto Primitives
 // ---------------------------------------------------------------------------
 
-fn load_stored_accounts(path: &PathBuf) -> Option<StoredAccounts> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let trimmed = text.trim();
+pub(crate) fn encrypt_secret_payload(plain: &[u8]) -> String {
+    if let Some(cipher) = dpapi_protect(plain) {
+        format!("DPAPI:{}", STANDARD.encode(cipher))
+    } else {
+        format!("PLAIN:{}", STANDARD.encode(plain))
+    }
+}
+
+pub(crate) fn decrypt_secret_payload(raw: &str) -> Option<Vec<u8>> {
+    let trimmed = raw.trim();
     if let Some(b64) = trimmed.strip_prefix("DPAPI:") {
         let encrypted = STANDARD.decode(b64).ok()?;
-        let plain = dpapi_unprotect(&encrypted)?;
-        return serde_json::from_slice(&plain).ok();
+        return dpapi_unprotect(&encrypted);
     }
     if let Some(b64) = trimmed.strip_prefix("PLAIN:") {
-        let plain = STANDARD.decode(b64).ok()?;
-        return serde_json::from_slice(&plain).ok();
+        return STANDARD.decode(b64).ok();
     }
-    serde_json::from_str(trimmed).ok()
+    Some(trimmed.as_bytes().to_vec())
+}
+
+fn load_stored_accounts(path: &PathBuf) -> Option<StoredAccounts> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let plain = decrypt_secret_payload(&text)?;
+    serde_json::from_slice(&plain).ok()
 }
 
 fn save_stored_accounts(path: &PathBuf, stored: &StoredAccounts) -> Result<(), String> {
@@ -3084,13 +3095,7 @@ fn save_stored_accounts(path: &PathBuf, stored: &StoredAccounts) -> Result<(), S
     }
     let json = serde_json::to_vec_pretty(stored)
         .map_err(|e| format!("Failed serializing accounts: {e}"))?;
-
-    let payload = if let Some(cipher) = dpapi_protect(&json) {
-        format!("DPAPI:{}", STANDARD.encode(cipher))
-    } else {
-        format!("PLAIN:{}", STANDARD.encode(json))
-    };
-
+    let payload = encrypt_secret_payload(&json);
     std::fs::write(path, payload).map_err(|e| format!("Failed writing accounts store: {e}"))
 }
 
