@@ -26,9 +26,8 @@ use sources::accounts::{
     is_placeholder_or_collage_cover, AccountsManager, DiscoveredSpotifyPlaylist,
 };
 use sources::cache::{AudioCacheManager, StreamPlayTarget};
-use sources::lossless::{LosslessAddonManager, LosslessAddonStatus};
 use sources::lyrics::{resolve_lyrics_for_track, LyricsCacheManager};
-use sources::puller::{resolve_audio_stream, resolve_video_id, ResolvedStream};
+use sources::puller::{resolve_audio_stream, resolve_video_id};
 use sources::search::search_music;
 use visuals::colors::{ColorPalette, PaletteCache};
 use visuals::glow_window::{
@@ -53,7 +52,6 @@ pub struct AppState {
     pub lyrics_config: Arc<Mutex<LyricsConfig>>,
     pub eq_config_path: PathBuf,
     pub accounts: Arc<AccountsManager>,
-    pub lossless: Arc<LosslessAddonManager>,
 }
 
 const YTM_LOGIN_WINDOW_LABEL: &str = "ytm-login";
@@ -62,14 +60,8 @@ const SPOTIFY_LOGIN_WINDOW_LABEL: &str = "spotify-login";
 impl AppState {
     fn resolver_status(&self) -> ResolverStatus {
         let (cache_bytes, cache_files, cache_limit_bytes, auto_cache_plays) = self.cache.stats();
-        let l_cfg = self.lossless.config();
-        let direct_streamer = if l_cfg.enabled && !l_cfg.endpoint_url.is_empty() {
-            String::from("Lossless Addon + YTM Fallback")
-        } else {
-            String::from("Native Rust InnerTube + Piped")
-        };
         ResolverStatus {
-            direct_streamer,
+            direct_streamer: String::from("Native Rust InnerTube + Piped"),
             cache_bytes,
             cache_files,
             cache_limit_bytes,
@@ -907,62 +899,6 @@ async fn get_playlist_tracks(
     Ok(tracks)
 }
 
-async fn resolve_with_priority_fallback(
-    state: &AppState,
-    track: &mut TrackInfo,
-) -> Result<(Option<PathBuf>, Option<ResolvedStream>), String> {
-    // Priority #2: Optional configured Lossless Addon / Sonido-Lossless endpoint
-    if let Some(lossless_stream) = state.lossless.resolve_track(&state.http, track).await {
-        if let Some(cached_path) = state.cache.get_cached_path(&lossless_stream.video_id) {
-            return Ok((Some(cached_path), Some(lossless_stream)));
-        }
-        return Ok((None, Some(lossless_stream)));
-    }
-
-    // Priority #3: Native YouTube Music fallback
-    let video_id = resolve_video_id(&state.http, track).await?;
-    if track.source != "spotify" {
-        track.source_id = Some(video_id.clone());
-    }
-    if let Some(cached_path) = state.cache.get_cached_path(&video_id) {
-        return Ok((Some(cached_path), None));
-    }
-
-    let resolved = resolve_audio_stream(&state.http, track).await?;
-    if track.source != "spotify" {
-        track.source_id = Some(resolved.video_id.clone());
-    }
-    Ok((None, Some(resolved)))
-}
-
-#[tauri::command]
-async fn get_lossless_status(state: State<'_, AppState>) -> Result<LosslessAddonStatus, String> {
-    Ok(state.lossless.status())
-}
-
-#[tauri::command]
-async fn set_lossless_config(
-    state: State<'_, AppState>,
-    enabled: bool,
-    endpoint_url: String,
-    access_token: Option<String>,
-    clear_token: Option<bool>,
-    preferred_quality: Option<String>,
-) -> Result<LosslessAddonStatus, String> {
-    state.lossless.update_config(
-        enabled,
-        endpoint_url,
-        access_token,
-        clear_token.unwrap_or(false),
-        preferred_quality,
-    )
-}
-
-#[tauri::command]
-async fn test_lossless_connection(state: State<'_, AppState>) -> Result<LosslessAddonStatus, String> {
-    Ok(state.lossless.test_connection(&state.http).await)
-}
-
 #[tauri::command]
 async fn play_track(
     app: AppHandle,
@@ -1019,9 +955,11 @@ async fn play_track(
         }
     }
 
-    // Cloud / on-demand track: Priority #2 (Lossless Addon) -> Priority #3 (YouTube Music)
-    let (cached_path_opt, resolved_opt) = resolve_with_priority_fallback(&state, &mut track).await?;
-    if let Some(cached_path) = cached_path_opt {
+    // Cloud / on-demand track: check LRU cache by video_id or track.id
+    let video_id = resolve_video_id(&state.http, &track).await?;
+    track.source_id = Some(video_id.clone());
+
+    if let Some(cached_path) = state.cache.get_cached_path(&video_id) {
         track.cached = true;
         spawn_palette_refresh(app.clone(), &state, track.clone());
         spawn_lyrics_refresh(app, &state, track.clone());
@@ -1033,7 +971,7 @@ async fn play_track(
         return Ok(snap);
     }
 
-    let resolved = resolved_opt.ok_or_else(|| String::from("No playable stream resolved"))?;
+    let resolved = resolve_audio_stream(&state.http, &track).await?;
     match state
         .cache
         .start_or_attach_with_options(
@@ -1079,26 +1017,27 @@ async fn play_track(
 }
 
 #[tauri::command]
-async fn prefetch_track(state: State<'_, AppState>, mut track: TrackInfo) -> Result<(), String> {
+async fn prefetch_track(state: State<'_, AppState>, track: TrackInfo) -> Result<(), String> {
     if track.is_demo || track.source == "local" || state.cache.is_track_downloaded(&track) {
         return Ok(());
     }
-    let (cached_path, resolved_opt) = resolve_with_priority_fallback(&state, &mut track).await?;
-    if cached_path.is_some() {
+    let video_id = resolve_video_id(&state.http, &track).await?;
+    if state.cache.get_cached_path(&video_id).is_some() {
         return Ok(());
     }
-    if let Some(resolved) = resolved_opt {
-        let _ = state
-            .cache
-            .start_or_attach_with_options(
-                &state.http,
-                &resolved.video_id,
-                &resolved,
-                Some(track),
-                false,
-            )
-            .await?;
-    }
+    let mut track_with_id = track;
+    track_with_id.source_id = Some(video_id);
+    let resolved = resolve_audio_stream(&state.http, &track_with_id).await?;
+    let _ = state
+        .cache
+        .start_or_attach_with_options(
+            &state.http,
+            &resolved.video_id,
+            &resolved,
+            Some(track_with_id),
+            false,
+        )
+        .await?;
     Ok(())
 }
 
@@ -1193,26 +1132,27 @@ async fn download_track(
             }
         }
     }
-    let (_cached_opt, resolved_opt) = resolve_with_priority_fallback(&state, &mut track).await?;
-    if let Some(resolved) = resolved_opt {
-        match state
-            .cache
-            .start_or_attach_with_options(
-                &state.http,
-                &resolved.video_id,
-                &resolved,
-                Some(track),
-                true,
-            )
-            .await?
-        {
-            StreamPlayTarget::CachedFile(_) => {}
-            StreamPlayTarget::Progressive(prog) => {
-                state
-                    .cache
-                    .wait_until_download_finished(&resolved.video_id, &prog)
-                    .await?;
-            }
+    let resolved = resolve_audio_stream(&state.http, &track).await?;
+    if track.source != "spotify" {
+        track.source_id = Some(resolved.video_id.clone());
+    }
+    match state
+        .cache
+        .start_or_attach_with_options(
+            &state.http,
+            &resolved.video_id,
+            &resolved,
+            Some(track),
+            true,
+        )
+        .await?
+    {
+        StreamPlayTarget::CachedFile(_) => {}
+        StreamPlayTarget::Progressive(prog) => {
+            state
+                .cache
+                .wait_until_download_finished(&resolved.video_id, &prog)
+                .await?;
         }
     }
     let status = state.resolver_status();
@@ -1337,7 +1277,6 @@ pub fn run() {
             let eq_config_path = app_data.join("eq_config.json");
             let discord_config_path = app_data.join("discord_rpc.json");
             let accounts = Arc::new(AccountsManager::new(app_data.join("accounts.dat")));
-            let lossless = Arc::new(LosslessAddonManager::new(app_data.join("lossless.dat")));
             let discord = Arc::new(DiscordRpcManager::new(discord_config_path));
 
             if let Ok(raw) = std::fs::read_to_string(&eq_config_path) {
@@ -1374,7 +1313,6 @@ pub fn run() {
                 lyrics_config: Arc::new(Mutex::new(LyricsConfig::default())),
                 eq_config_path,
                 accounts,
-                lossless,
             });
 
             // Re-assert topmost z-order while glow-overlay is active so clicking the
@@ -1472,9 +1410,6 @@ pub fn run() {
             clear_audio_cache,
             get_discord_rpc_status,
             set_discord_rpc_config,
-            get_lossless_status,
-            set_lossless_config,
-            test_lossless_connection,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Sonido");

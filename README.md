@@ -72,8 +72,9 @@ Designed for both everyday listening and audiophile tuning, Sonido brings togeth
     <td width="50%" valign="top">
 
 #### Playback
-- Stream tracks on demand with zero ads
+- Stream tracks on demand with zero ads and full seek support
 - Native multi-format local playback (`MP3`, `FLAC`, `M4A`, `AAC`, `OGG`, `WAV`, `ALAC`)
+- Background-resilient Windows real-time audio priority & larger ring-buffer headroom
 - Smart **Auto-Add (`∞`)** continuation blending official studio audio
 - Native **Shuffle** and **Repeat (`Off` / `All` / `One`)** modes
 - Repeat-listen auto-downloading & manual **Downloads** for offline playback

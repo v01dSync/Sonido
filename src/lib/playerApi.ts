@@ -10,7 +10,6 @@ import type {
   EqConfig,
   EqStateResponse,
   GlowConfig,
-  LosslessAddonStatus,
   LyricsConfig,
   LyricsTrack,
   MonitorInfo,
@@ -200,30 +199,6 @@ export function getDiscordRpcStatus(): Promise<DiscordRpcStatus> {
 
 export function setDiscordRpcConfig(config: DiscordRpcConfig): Promise<DiscordRpcStatus> {
   return invoke<DiscordRpcStatus>("set_discord_rpc_config", { config });
-}
-
-export function getLosslessStatus(): Promise<LosslessAddonStatus> {
-  return invoke<LosslessAddonStatus>("get_lossless_status");
-}
-
-export function setLosslessConfig(params: {
-  enabled: boolean;
-  endpointUrl: string;
-  accessToken?: string;
-  clearToken?: boolean;
-  preferredQuality?: "hi_res" | "lossless";
-}): Promise<LosslessAddonStatus> {
-  return invoke<LosslessAddonStatus>("set_lossless_config", {
-    enabled: params.enabled,
-    endpointUrl: params.endpointUrl,
-    accessToken: params.accessToken ?? null,
-    clearToken: params.clearToken ?? false,
-    preferredQuality: params.preferredQuality ?? null,
-  });
-}
-
-export function testLosslessConnection(): Promise<LosslessAddonStatus> {
-  return invoke<LosslessAddonStatus>("test_lossless_connection");
 }
 
 export function getGlowConfig(): Promise<GlowConfig> {

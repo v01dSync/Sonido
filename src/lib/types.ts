@@ -71,18 +71,6 @@ export interface DiscordRpcStatus {
   lastError: string | null;
 }
 
-export interface LosslessAddonStatus {
-  enabled: boolean;
-  endpointUrl: string;
-  hasToken: boolean;
-  preferredQuality: "hi_res" | "lossless";
-  connected: boolean;
-  protocol: string | null;
-  providerName: string | null;
-  lastStatus: string | null;
-  lastError: string | null;
-}
-
 export interface ColorPalette {
   primary: [number, number, number];
   secondary: [number, number, number];
