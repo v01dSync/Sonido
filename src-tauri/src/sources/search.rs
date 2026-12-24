@@ -145,7 +145,7 @@ fn parse_ytm_song_renderer(renderer: &Value) -> Option<TrackInfo> {
         .and_then(|arr| arr.last())
         .and_then(|t| t.get("url"))
         .and_then(|u| u.as_str())
-        .map(upgrade_yt_thumb);
+        .map(upgrade_artwork_url);
 
     Some(TrackInfo {
         id: format!("yt:{video_id}"),
@@ -174,12 +174,37 @@ fn extract_runs_text(col: &Value) -> Option<String> {
     Some(joined.trim().to_string())
 }
 
-fn upgrade_yt_thumb(url: &str) -> String {
-    if let Some(idx) = url.find("=w") {
-        format!("{}=w240-h240-l90-rj", &url[..idx])
-    } else {
-        url.to_string()
+/// Upgrades Google Music (`=w`/`=s`), Apple/iTunes (`100x100bb`/`600x600bb`), and Spotify CDN
+/// artwork URLs to crisp high-resolution square assets (up to 1200x1200).
+pub fn upgrade_artwork_url(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.starts_with("data:") || trimmed.starts_with("blob:") {
+        return url.to_string();
     }
+
+    if trimmed.contains("googleusercontent.com") || trimmed.contains("ggpht.com") {
+        if let Some(idx) = trimmed.find("=w").or_else(|| trimmed.find("=s")) {
+            return format!("{}=w1200-h1200-l95-rj", &trimmed[..idx]);
+        }
+    } else if let Some(idx) = trimmed.find("=w") {
+        return format!("{}=w1200-h1200-l95-rj", &trimmed[..idx]);
+    }
+
+    if trimmed.contains("mzstatic.com") {
+        for size in ["100x100bb", "200x200bb", "300x300bb", "600x600bb"] {
+            if trimmed.contains(size) {
+                return trimmed.replace(size, "1200x1200bb");
+            }
+        }
+    }
+
+    if trimmed.contains("scdn.co/image/") {
+        return trimmed
+            .replace("ab67616d00004851", "ab67616d0000b273")
+            .replace("ab67616d00001e02", "ab67616d0000b273");
+    }
+
+    trimmed.to_string()
 }
 
 pub fn parse_duration_str(raw: &str) -> Option<u64> {
@@ -260,7 +285,7 @@ pub async fn search_itunes(client: &reqwest::Client, query: &str) -> Result<Vec<
                 .unwrap_or_else(|| format!("search:{artist}:{title}"));
             let cover_url = item
                 .artwork_url100
-                .map(|u| u.replace("100x100bb", "600x600bb"));
+                .map(|u| upgrade_artwork_url(&u));
 
             Some(TrackInfo {
                 id: id.clone(),
@@ -396,7 +421,19 @@ mod tests {
             .cover_url
             .as_deref()
             .unwrap()
-            .ends_with("=w240-h240-l90-rj"));
+            .ends_with("=w1200-h1200-l95-rj"));
+        assert_eq!(
+            upgrade_artwork_url("https://yt3.googleusercontent.com/xyz=s120-c-k-no"),
+            "https://yt3.googleusercontent.com/xyz=s120-c-k-no".replace("=s120-c-k-no", "=w1200-h1200-l95-rj")
+        );
+        assert_eq!(
+            upgrade_artwork_url("https://is1-ssl.mzstatic.com/image/thumb/100x100bb.jpg"),
+            "https://is1-ssl.mzstatic.com/image/thumb/1200x1200bb.jpg"
+        );
+        assert_eq!(
+            upgrade_artwork_url("https://i.scdn.co/image/ab67616d00004851deadbeef"),
+            "https://i.scdn.co/image/ab67616d0000b273deadbeef"
+        );
     }
 
     #[test]

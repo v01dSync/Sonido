@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { getChangelogReleases, parseReleaseNotesBody } from "../changelog";
   import ProviderLogo from "./ProviderLogo.svelte";
   import type {
     AppUpdateState,
@@ -32,6 +33,7 @@
     onSetDiscordRpcConfig: (config: DiscordRpcConfig) => Promise<void>;
     onRefreshDiscordRpcStatus: () => void;
     onCheckUpdate: () => Promise<void>;
+    onOpenWhatsNew?: () => void;
     onUpdateEqConfig: (config: EqConfig) => void;
     onSelectEqPreset: (preset: string) => void;
     onImportAutoeqFile: () => void;
@@ -70,6 +72,7 @@
     onSetDiscordRpcConfig,
     onRefreshDiscordRpcStatus,
     onCheckUpdate,
+    onOpenWhatsNew,
     onUpdateEqConfig,
     onSelectEqPreset,
     onImportAutoeqFile,
@@ -88,6 +91,9 @@
   }: Props = $props();
 
   let pasteOpen = $state(false);
+  const changelogReleases = getChangelogReleases();
+  const latestRelease = changelogReleases[0] ?? null;
+  const incomingGroups = $derived(parseReleaseNotesBody(appUpdate.releaseNotes, "Incoming Changes"));
   let pasteName = $state("");
   let pasteText = $state("");
   let pasteError = $state<string | null>(null);
@@ -1178,6 +1184,49 @@
           Signed auto-updates work automatically on installed NSIS/MSI builds.
         </p>
       {/if}
+
+      {#if incomingGroups.length > 0 || latestRelease}
+        <div class="changelog-panel">
+          <div class="changelog-head">
+            <span class="changelog-kicker">
+              {#if incomingGroups.length > 0 && appUpdate.availableVersion}
+                INCOMING UPDATE · v{appUpdate.availableVersion}
+              {:else}
+                CHANGELOG · v{appUpdate.currentVersion}
+              {/if}
+            </span>
+            {#if onOpenWhatsNew}
+              <button type="button" class="text-link-mini" onclick={onOpenWhatsNew}>
+                What's New popup
+              </button>
+            {/if}
+          </div>
+
+          {#if incomingGroups.length > 0}
+            {#each incomingGroups as grp (grp.heading)}
+              <div class="changelog-group">
+                <strong>{grp.heading}</strong>
+                <ul>
+                  {#each grp.items as item}
+                    <li>{item}</li>
+                  {/each}
+                </ul>
+              </div>
+            {/each}
+          {:else if latestRelease}
+            {#each latestRelease.groups as grp (grp.heading)}
+              <div class="changelog-group">
+                <strong>{grp.heading}</strong>
+                <ul>
+                  {#each grp.items as item}
+                    <li>{item}</li>
+                  {/each}
+                </ul>
+              </div>
+            {/each}
+          {/if}
+        </div>
+      {/if}
     </div>
   </div>
 </section>
@@ -1883,5 +1932,63 @@
 
   .update-err {
     color: #f87171;
+  }
+
+  .changelog-panel {
+    margin-top: 6px;
+    padding-top: 12px;
+    border-top: 1px solid var(--glass-border);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .changelog-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .changelog-kicker {
+    font-size: 0.68rem;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    color: var(--text-muted);
+  }
+
+  .text-link-mini {
+    font-size: 0.72rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  .text-link-mini:hover {
+    color: var(--text-primary);
+  }
+
+  .changelog-group {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .changelog-group strong {
+    font-size: 0.77rem;
+    font-weight: 700;
+    color: var(--text-primary);
+  }
+
+  .changelog-group ul {
+    margin: 0;
+    padding-left: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    color: var(--text-secondary);
+    font-size: 0.76rem;
+    line-height: 1.45;
   }
 </style>

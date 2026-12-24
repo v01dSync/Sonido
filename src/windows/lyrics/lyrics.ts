@@ -99,14 +99,22 @@ async function boot() {
     nextLineEl.textContent = upcoming ? upcoming.text : "";
   };
 
-  const frameTick = () => {
-    const now = performance.now();
+  let rafId = 0;
+  let lastShadow = "";
+
+  const renderStaticOrIdle = () => {
     const interpolatedPosMs = isPlaying
-      ? lastFramePosMs + Math.min(250, Math.max(0, now - lastFramePerf))
+      ? lastFramePosMs + Math.min(250, Math.max(0, performance.now() - lastFramePerf))
       : lastFramePosMs;
     const effectivePosMs = Math.max(0, interpolatedPosMs + 80 - config.offsetMs);
 
-    cardEl.style.boxShadow = `0 16px 40px rgba(0,0,0,0.45), 0 0 ${18 + beat * 24}px rgba(124,92,255,${(0.16 + beat * 0.25).toFixed(2)})`;
+    const nextShadow = isPlaying
+      ? `0 16px 40px rgba(0,0,0,0.45), 0 0 ${(18 + beat * 24).toFixed(1)}px rgba(124,92,255,${(0.16 + beat * 0.25).toFixed(2)})`
+      : "0 16px 40px rgba(0,0,0,0.45)";
+    if (nextShadow !== lastShadow) {
+      lastShadow = nextShadow;
+      cardEl.style.boxShadow = nextShadow;
+    }
 
     if (lyrics && lyrics.syncMode !== "plain" && lyrics.syncMode !== "none") {
       const idx = findActiveLineIndex(lyrics.lines, effectivePosMs);
@@ -133,10 +141,22 @@ async function boot() {
       renderedLineIdx = -2;
       renderLineDom(-1);
     }
-
-    requestAnimationFrame(frameTick);
   };
-  requestAnimationFrame(frameTick);
+
+  const ensureLoop = () => {
+    if (!rafId && isPlaying) {
+      rafId = requestAnimationFrame(frameTick);
+    }
+  };
+
+  const frameTick = () => {
+    rafId = 0;
+    renderStaticOrIdle();
+    if (isPlaying) {
+      rafId = requestAnimationFrame(frameTick);
+    }
+  };
+  renderStaticOrIdle();
 
   const nudgeOffset = async (deltaMs: number) => {
     const next = { ...config, offsetMs: config.offsetMs + deltaMs };
@@ -146,6 +166,7 @@ async function boot() {
     } catch {
       // ignore non-fatal IPC error
     }
+    renderStaticOrIdle();
   };
 
   offsetBackBtn.onclick = () => nudgeOffset(-250);
@@ -161,8 +182,14 @@ async function boot() {
     channel.onmessage = (frame) => {
       lastFramePosMs = frame.positionMs;
       lastFramePerf = performance.now();
+      const wasPlaying = isPlaying;
       isPlaying = frame.isPlaying;
       beat = frame.beat;
+      if (isPlaying) {
+        ensureLoop();
+      } else if (wasPlaying) {
+        renderStaticOrIdle();
+      }
     };
     await invoke("subscribe_lyrics_frames", { channel });
   } catch (err) {
@@ -178,7 +205,8 @@ async function boot() {
     lastFramePosMs = snap.positionMs;
     lastFramePerf = performance.now();
     isPlaying = snap.isPlaying;
-    renderLineDom(lyrics ? findActiveLineIndex(lyrics.lines, lastFramePosMs + config.offsetMs) : -1);
+    renderStaticOrIdle();
+    ensureLoop();
   } catch (err) {
     console.error("lyrics initial fetch failed:", err);
   }
@@ -186,10 +214,12 @@ async function boot() {
   await listen<LyricsTrack>("sonido://lyrics", (e) => {
     lyrics = e.payload;
     renderedLineIdx = -99;
+    renderStaticOrIdle();
   });
   await listen<LyricsConfig>("sonido://lyrics-config", (e) => {
     config = e.payload;
     applyConfigStyles();
+    renderStaticOrIdle();
   });
   await listen<ColorPalette>("sonido://palette", (e) => {
     applyPalette(e.payload);

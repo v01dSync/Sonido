@@ -67,6 +67,15 @@
     togglePlayPause,
   } from "./lib/playerApi";
   import { findActiveLineIndex, wordSweepProgress } from "./lib/lyricsSync";
+  import { upgradeCoverUrl } from "./lib/artwork";
+  import {
+    CHANGELOG_SEEN_KEY,
+    PENDING_NOTES_KEY_PREFIX,
+    getChangelogReleases,
+    parseReleaseNotesBody,
+    type ChangelogGroup,
+  } from "./lib/changelog";
+  import { initYtmCipherBridge } from "./lib/ytmCipherBridge";
   import {
     buildShuffleOrder,
     countUpcomingTracks,
@@ -161,6 +170,9 @@
     lastCheckedMs: null,
     error: null,
   });
+  let showWhatsNewModal = $state(false);
+  let whatsNewVersion = $state("0.1.0");
+  let whatsNewGroups = $state<ChangelogGroup[]>([]);
   let showGlowMenu = $state(false);
   let showLyricsMenu = $state(false);
   let showLyricsProviderMenu = $state(false);
@@ -273,6 +285,8 @@
   let lastFramePosMs = 0;
   let lastFramePerf = 0;
   let lastLowEndFramePerf = 0;
+  let uiVisible = $state(typeof document !== "undefined" ? !document.hidden : true);
+  let uiFocused = $state(typeof document !== "undefined" ? document.hasFocus() : true);
   let lyricsScrollEl = $state<HTMLDivElement | null>(null);
   let lastScrolledLine = -1;
   let lyricsRafId = 0;
@@ -375,7 +389,7 @@
 
   function coverFor(track: TrackInfo | null): string | null {
     if (!track) return null;
-    return track.coverDataUrl ?? track.coverUrl ?? null;
+    return track.coverDataUrl ?? upgradeCoverUrl(track.coverUrl);
   }
 
   function closePopovers() {
@@ -1228,6 +1242,13 @@
         downloadedBytes: 0,
         totalBytes: 0,
       };
+      try {
+        if (update.version && update.body) {
+          localStorage.setItem(`${PENDING_NOTES_KEY_PREFIX}${update.version}`, update.body);
+        }
+      } catch {
+        // ignore storage errors
+      }
 
       let downloaded = 0;
       let total = 0;
@@ -1277,8 +1298,49 @@
     }
   }
 
+  function openWhatsNewModal(ver: string, markSeen = true) {
+    let groups: ChangelogGroup[] = [];
+    try {
+      const pendingBody = localStorage.getItem(`${PENDING_NOTES_KEY_PREFIX}${ver}`);
+      if (pendingBody) {
+        groups = parseReleaseNotesBody(pendingBody, `What's New in v${ver}`);
+        localStorage.removeItem(`${PENDING_NOTES_KEY_PREFIX}${ver}`);
+      }
+    } catch {
+      // ignore storage errors
+    }
+    if (groups.length === 0) {
+      const releases = getChangelogReleases();
+      const matched =
+        releases.find((r) => r.version.replace(/^v/i, "") === ver.replace(/^v/i, "")) ??
+        releases[0];
+      groups = matched?.groups ?? [];
+    }
+    if (groups.length === 0) return;
+
+    whatsNewVersion = ver;
+    whatsNewGroups = groups;
+    showWhatsNewModal = true;
+    if (markSeen) {
+      try {
+        localStorage.setItem(CHANGELOG_SEEN_KEY, ver);
+      } catch {
+        // ignore storage errors
+      }
+    }
+  }
+
+  function dismissWhatsNewModal() {
+    showWhatsNewModal = false;
+    try {
+      localStorage.setItem(CHANGELOG_SEEN_KEY, whatsNewVersion);
+    } catch {
+      // ignore storage errors
+    }
+  }
+
   function tickLyricsClock() {
-    if (isPlaying && !isSeeking) {
+    if (isPlaying && !isSeeking && uiVisible && uiFocused) {
       smoothPosMs = lastFramePosMs + Math.min(250, Math.max(0, performance.now() - lastFramePerf));
       lyricsRafId = requestAnimationFrame(tickLyricsClock);
     } else {
@@ -1288,7 +1350,7 @@
   }
 
   $effect(() => {
-    if ((activeTab === "lyrics" || activeTab === "stage" || cinemaOpen) && isPlaying) {
+    if (uiVisible && uiFocused && (activeTab === "lyrics" || activeTab === "stage" || cinemaOpen) && isPlaying) {
       if (!lyricsRafId) {
         lyricsRafId = requestAnimationFrame(tickLyricsClock);
       }
@@ -1319,11 +1381,20 @@
 
   onMount(() => {
     let disposed = false;
+    const disposeCipherBridge = initYtmCipherBridge();
 
     getVersion()
       .then((ver) => {
         if (!disposed && ver) {
           appUpdate = { ...appUpdate, currentVersion: ver };
+          try {
+            const lastSeen = localStorage.getItem(CHANGELOG_SEEN_KEY);
+            if (lastSeen !== ver) {
+              openWhatsNewModal(ver, true);
+            }
+          } catch {
+            // ignore storage errors
+          }
         }
       })
       .catch(() => {});
@@ -1355,7 +1426,7 @@
         durationMs = frame.durationMs;
       }
       const visualReactive =
-        !document.hidden && (activeTab === "stage" || activeTab === "lyrics" || cinemaOpen);
+        uiVisible && uiFocused && (activeTab === "stage" || activeTab === "lyrics" || cinemaOpen);
       if (visualReactive) {
         subBass = frame.subBass;
         bass = frame.bass;
@@ -1433,6 +1504,12 @@
     let pollTick = 0;
     const endCheckTimer = window.setInterval(async () => {
       pollTick += 1;
+      const inBackground = !uiVisible || !uiFocused;
+      const remainingMs = durationMs > 0 ? durationMs - positionMs : 0;
+      const nearEnd = isPlaying && durationMs > 0 && remainingMs <= 10_000;
+      if (inBackground && !nearEnd && pollTick % 4 !== 0) {
+        return;
+      }
       const snap = await getPlaybackState();
       if (snap.playbackError && !errorMsg) {
         errorMsg = snap.playbackError;
@@ -1446,7 +1523,7 @@
           listenRecorded = false;
           listenLastTickPerf = nowPerf;
         } else if (snap.isPlaying && !isBuffering) {
-          const dt = Math.min(1000, Math.max(0, nowPerf - listenLastTickPerf));
+          const dt = Math.min(2500, Math.max(0, nowPerf - listenLastTickPerf));
           listenAccumMs += dt;
           if (!listenRecorded && !snap.currentTrack.isDemo && snap.currentTrack.source !== "local") {
             const dur = snap.durationMs > 0 ? snap.durationMs : snap.currentTrack.durationMs;
@@ -1459,7 +1536,7 @@
                 .then((promoted) => {
                   if (promoted) {
                     refreshDownloadsState();
-    refreshDiscordRpcStatus();
+                    refreshDiscordRpcStatus();
                   }
                 })
                 .catch(() => {});
@@ -1469,10 +1546,10 @@
       }
       listenLastTickPerf = nowPerf;
 
-      if (pollTick % 6 === 0 && isPlaying) {
+      if (!inBackground && pollTick % 6 === 0 && isPlaying) {
         refreshResolverStatus();
       }
-      if (pollTick % 6 === 0 && activeTab === "settings") {
+      if (!inBackground && pollTick % 6 === 0 && activeTab === "settings") {
         refreshDiscordRpcStatus();
       }
       if (snap.endedCount > lastEndedCount) {
@@ -1530,6 +1607,11 @@
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code === "Escape" && showWhatsNewModal) {
+        e.preventDefault();
+        dismissWhatsNewModal();
+        return;
+      }
       if (e.code === "Escape" && cinemaOpen) {
         e.preventDefault();
         exitCinemaStage();
@@ -1557,14 +1639,24 @@
     const syncVisibility = () => {
       const visible = !document.hidden;
       const focused = document.hasFocus();
+      uiVisible = visible;
+      uiFocused = focused;
+      document.documentElement.dataset.background = !visible || !focused ? "true" : "false";
       void setUiVisibility(focused, visible).catch(() => {});
-      if (!visible && lyricsRafId) {
+      if ((!visible || !focused) && lyricsRafId) {
         cancelAnimationFrame(lyricsRafId);
         lyricsRafId = 0;
-      } else if (visible && isPlaying && (activeTab === "lyrics" || activeTab === "stage" || cinemaOpen) && !lyricsRafId) {
+      } else if (visible && focused && isPlaying && (activeTab === "lyrics" || activeTab === "stage" || cinemaOpen) && !lyricsRafId) {
         lastFramePosMs = positionMs;
         lastFramePerf = performance.now();
         lyricsRafId = requestAnimationFrame(tickLyricsClock);
+      }
+      if (!visible || !focused) {
+        subBass = 0;
+        bass = 0;
+        mid = 0;
+        high = 0;
+        beat = 0;
       }
     };
     syncVisibility();
@@ -1592,6 +1684,7 @@
       unlistenLyricsCfgPromise.then((u) => u());
       unlistenAccountsPromise.then((u) => u());
       unlistenDownloadsPromise.then((u) => u());
+      disposeCipherBridge();
     };
   });
 </script>
@@ -1625,6 +1718,7 @@
       posMs={smoothPosMs}
       offsetMs={lyricsConfig.offsetMs}
       {isPlaying}
+      paused={!uiVisible || !uiFocused}
       {beat}
       {bass}
       {spectrum}
@@ -1649,10 +1743,10 @@
   class:drop-active={isDraggingOver}
   style={`--art-1: ${palette.hexes[0] ?? "#f5f5f7"}; --art-2: ${palette.hexes[1] ?? "#d1d1d6"}`}
 >
-  {#if !lowEndMode}
+  {#if !lowEndMode && uiVisible && uiFocused}
     <div
       class="ambient-backdrop"
-      style={`background-image: url('${currentTrack?.coverUrl || sonidoLogo}');`}
+      style={`background-image: url('${coverFor(currentTrack) || sonidoLogo}');`}
       aria-hidden="true"
     ></div>
   {/if}
@@ -2546,6 +2640,7 @@
           onSetDiscordRpcConfig={handleSetDiscordRpcConfig}
           onRefreshDiscordRpcStatus={refreshDiscordRpcStatus}
           onCheckUpdate={() => runAppUpdate(false)}
+          onOpenWhatsNew={() => openWhatsNewModal(appUpdate.currentVersion, true)}
           onUpdateEqConfig={handleUpdateEqConfig}
           onSelectEqPreset={handleSelectEqPreset}
           onImportAutoeqFile={handleImportAutoeqFile}
@@ -2709,6 +2804,58 @@
     </div>
   </footer>
 </div>
+{/if}
+
+{#if showWhatsNewModal}
+  <div
+    class="whats-new-backdrop"
+    role="presentation"
+    onclick={(e) => {
+      if (e.target === e.currentTarget) dismissWhatsNewModal();
+    }}
+  >
+    <div
+      class="whats-new-modal"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="whats-new-title"
+      tabindex="-1"
+    >
+      <div class="whats-new-head">
+        <div>
+          <span class="whats-new-kicker">WHAT'S NEW IN SONIDO</span>
+          <h2 id="whats-new-title">Updated to v{whatsNewVersion}</h2>
+        </div>
+        <button
+          type="button"
+          class="whats-new-close"
+          aria-label="Close changelog"
+          onclick={dismissWhatsNewModal}
+        >
+          ✕
+        </button>
+      </div>
+
+      <div class="whats-new-body">
+        {#each whatsNewGroups as grp (grp.heading)}
+          <div class="whats-new-group">
+            <h3>{grp.heading}</h3>
+            <ul>
+              {#each grp.items as item}
+                <li>{item}</li>
+              {/each}
+            </ul>
+          </div>
+        {/each}
+      </div>
+
+      <div class="whats-new-foot">
+        <button type="button" class="whats-new-cta" onclick={dismissWhatsNewModal}>
+          Got it
+        </button>
+      </div>
+    </div>
+  </div>
 {/if}
 
 <style>
@@ -3891,5 +4038,113 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .whats-new-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 2500;
+    background: rgba(6, 8, 12, 0.62);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+  }
+
+  .whats-new-modal {
+    width: min(560px, 100%);
+    max-height: min(78vh, 660px);
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    padding: 22px 24px;
+    border-radius: 22px;
+    background: var(--bg-popover);
+    border: 1px solid var(--glass-border-strong);
+    box-shadow: var(--glass-shadow);
+    color: var(--text-primary);
+  }
+
+  .whats-new-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .whats-new-kicker {
+    display: block;
+    font-size: 0.68rem;
+    font-weight: 700;
+    letter-spacing: 0.1em;
+    color: var(--text-muted);
+    margin-bottom: 4px;
+  }
+
+  .whats-new-head h2 {
+    margin: 0;
+    font-size: 1.28rem;
+    letter-spacing: -0.02em;
+  }
+
+  .whats-new-close {
+    width: 30px;
+    height: 30px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--bg-glass-pill);
+    border: 1px solid var(--glass-border);
+    color: var(--text-secondary);
+    font-size: 0.85rem;
+  }
+
+  .whats-new-close:hover {
+    color: var(--text-primary);
+    background: var(--bg-glass-strong);
+  }
+
+  .whats-new-body {
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    padding-right: 4px;
+  }
+
+  .whats-new-group h3 {
+    margin: 0 0 6px;
+    font-size: 0.84rem;
+    font-weight: 700;
+    color: var(--text-primary);
+  }
+
+  .whats-new-group ul {
+    margin: 0;
+    padding-left: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    color: var(--text-secondary);
+    font-size: 0.82rem;
+    line-height: 1.5;
+  }
+
+  .whats-new-foot {
+    display: flex;
+    justify-content: flex-end;
+    padding-top: 4px;
+  }
+
+  .whats-new-cta {
+    padding: 9px 22px;
+    border-radius: 999px;
+    background: var(--accent);
+    color: var(--accent-contrast);
+    font-size: 0.84rem;
+    font-weight: 600;
   }
 </style>

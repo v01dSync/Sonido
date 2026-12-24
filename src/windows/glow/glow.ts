@@ -213,8 +213,21 @@ async function boot() {
 
   const startMs = performance.now();
   let lastMs = startMs;
+  let glowRafId = 0;
+
+  const ensureGlowLoop = () => {
+    if (!glowRafId && config.enabled) {
+      lastMs = performance.now();
+      glowRafId = requestAnimationFrame(render);
+    }
+  };
 
   const render = (now: number) => {
+    glowRafId = 0;
+    if (!config.enabled) {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      return;
+    }
     const dt = Math.min(0.05, Math.max(0.001, (now - lastMs) * 0.001));
     lastMs = now;
     resize();
@@ -357,9 +370,11 @@ async function boot() {
       ctx.restore();
     }
 
-    requestAnimationFrame(render);
+    if (config.enabled) {
+      glowRafId = requestAnimationFrame(render);
+    }
   };
-  requestAnimationFrame(render);
+  ensureGlowLoop();
 
   try {
     const channel = new Channel<AudioFrame>();
@@ -370,6 +385,7 @@ async function boot() {
       high = frame.high;
       beat = frame.beat;
       energy = frame.energy;
+      if (isPlaying && config.enabled) ensureGlowLoop();
     };
     await invoke("subscribe_glow_frames", { channel });
   } catch (err) {
@@ -381,6 +397,7 @@ async function boot() {
     albumPalette = await invoke<ColorPalette>("get_current_palette");
     const snap = await invoke<{ isPlaying: boolean }>("get_playback_state");
     isPlaying = snap.isPlaying;
+    ensureGlowLoop();
   } catch (err) {
     console.error("glow initial state fetch failed:", err);
   }
@@ -390,6 +407,7 @@ async function boot() {
   });
   await listen<GlowConfig>("sonido://glow-config", (e) => {
     config = e.payload;
+    ensureGlowLoop();
   });
 }
 

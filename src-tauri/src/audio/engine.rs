@@ -39,9 +39,7 @@ mod win_rt {
     use std::ffi::c_void;
     use std::mem::size_of;
 
-    const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
     const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
-    const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
     const PROCESS_POWER_THROTTLING: u32 = 4;
     const THREAD_POWER_THROTTLING: u32 = 4;
     const EXECUTION_SPEED_MASK: u32 = 0x1;
@@ -57,7 +55,6 @@ mod win_rt {
     extern "system" {
         fn GetCurrentProcess() -> *mut c_void;
         fn GetCurrentThread() -> *mut c_void;
-        fn SetPriorityClass(h_process: *mut c_void, dw_priority_class: u32) -> i32;
         fn SetThreadPriority(h_thread: *mut c_void, n_priority: i32) -> i32;
         fn SetProcessInformation(
             h_process: *mut c_void,
@@ -73,19 +70,14 @@ mod win_rt {
         ) -> i32;
     }
 
-    #[link(name = "winmm")]
-    extern "system" {
-        fn timeBeginPeriod(u_period: u32) -> u32;
-    }
-
     #[link(name = "avrt")]
     extern "system" {
         fn AvSetMmThreadCharacteristicsW(task_name: *const u16, task_index: *mut u32)
             -> *mut c_void;
     }
 
-    /// Prevents Windows 11 Efficiency Mode / EcoQoS and background timer coalescing
-    /// from throttling audio playback when Sonido is minimized or unfocused.
+    /// Prevents Windows 11 Efficiency Mode / EcoQoS from throttling audio playback when
+    /// minimized or unfocused, without elevating UI/WebView process priority or timer rate.
     pub fn init_process_realtime_audio() {
         let state = PowerThrottlingState {
             version: 1,
@@ -94,14 +86,12 @@ mod win_rt {
         };
         unsafe {
             let proc_handle = GetCurrentProcess();
-            let _ = SetPriorityClass(proc_handle, ABOVE_NORMAL_PRIORITY_CLASS);
             let _ = SetProcessInformation(
                 proc_handle,
                 PROCESS_POWER_THROTTLING,
                 &state,
                 size_of::<PowerThrottlingState>() as u32,
             );
-            let _ = timeBeginPeriod(1);
         }
     }
 
@@ -141,7 +131,7 @@ mod win_rt {
                 size_of::<PowerThrottlingState>() as u32,
             );
             let _ = AvSetMmThreadCharacteristicsW(task_name.as_ptr(), &mut task_idx);
-            let _ = SetThreadPriority(th, THREAD_PRIORITY_TIME_CRITICAL);
+            let _ = SetThreadPriority(th, THREAD_PRIORITY_ABOVE_NORMAL);
         }
     }
 }
@@ -165,6 +155,7 @@ enum EngineCommand {
         ext: String,
         fallback_path: Option<PathBuf>,
         seek_enabled: Option<Arc<AtomicBool>>,
+        bitrate_kbps: Option<u32>,
         track: TrackInfo,
         autoplay: bool,
         ack: mpsc::SyncSender<Result<(), String>>,
@@ -517,6 +508,7 @@ impl AudioEngine {
         ext: String,
         fallback_path: Option<PathBuf>,
         seek_enabled: Option<Arc<AtomicBool>>,
+        bitrate_kbps: Option<u32>,
         track: TrackInfo,
     ) -> Result<PlaybackSnapshot, String> {
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
@@ -526,6 +518,7 @@ impl AudioEngine {
                 ext,
                 fallback_path,
                 seek_enabled,
+                bitrate_kbps,
                 track,
                 autoplay: true,
                 ack: ack_tx,
@@ -819,24 +812,48 @@ struct FileSourceState {
     pending_offset: usize,
 }
 
-impl FileSourceState {
-    fn honest_quality_label(&self, source: &str) -> String {
-        let sr_khz = format!("{:.1} kHz", self.src_sample_rate as f32 / 1000.0);
-        if self.is_lossless {
-            let hi_res = self.bits_per_sample.unwrap_or(16) >= 24 || self.src_sample_rate > 48_000;
-            let tier = if hi_res { "Lossless Hi-Res" } else { "Lossless" };
-            match self.bits_per_sample {
-                Some(b) => format!("{} · {b}-bit / {sr_khz} ({tier})", self.codec_name),
-                None => format!("{} · {sr_khz} ({tier})", self.codec_name),
-            }
-        } else {
-            let origin = match source {
-                "local" => "Lossy",
-                "spotify" => "Spotify Match · YouTube Lossy",
-                _ => "YouTube Stream · Lossy",
-            };
-            format!("{} · {sr_khz} ({origin})", self.codec_name)
+fn format_quality_label(
+    codec_name: &str,
+    is_lossless: bool,
+    src_sample_rate: u32,
+    bits_per_sample: Option<u32>,
+    bitrate_kbps: Option<u32>,
+    source: &str,
+) -> String {
+    let sr_khz = format!("{:.1} kHz", src_sample_rate as f32 / 1000.0);
+    if is_lossless {
+        let hi_res = bits_per_sample.unwrap_or(16) >= 24 || src_sample_rate > 48_000;
+        let tier = if hi_res { "Lossless Hi-Res" } else { "Lossless" };
+        match bits_per_sample {
+            Some(b) => format!("{codec_name} · {b}-bit / {sr_khz} ({tier})"),
+            None => format!("{codec_name} · {sr_khz} ({tier})"),
         }
+    } else {
+        let is_ytm_premium = bitrate_kbps.unwrap_or(0) >= 200 && source != "local";
+        let origin = match source {
+            "local" => "Lossy",
+            "spotify" if is_ytm_premium => "Spotify Match · YTM Premium",
+            "spotify" => "Spotify Match · YouTube Lossy",
+            _ if is_ytm_premium => "YTM Premium",
+            _ => "YouTube Stream · Lossy",
+        };
+        match bitrate_kbps.filter(|&k| k > 0) {
+            Some(kbps) => format!("{codec_name} · {kbps} kbps / {sr_khz} ({origin})"),
+            None => format!("{codec_name} · {sr_khz} ({origin})"),
+        }
+    }
+}
+
+impl FileSourceState {
+    fn honest_quality_label(&self, source: &str, bitrate_kbps: Option<u32>) -> String {
+        format_quality_label(
+            self.codec_name,
+            self.is_lossless,
+            self.src_sample_rate,
+            self.bits_per_sample,
+            bitrate_kbps,
+            source,
+        )
     }
 }
 
@@ -1092,7 +1109,17 @@ fn decoder_thread_loop(
                             if track.duration_ms == 0 && probed_dur > 0 {
                                 track.duration_ms = probed_dur;
                             }
-                            let quality = file_state.honest_quality_label(&track.source);
+                            let computed_kbps = if !file_state.is_lossless && track.duration_ms > 1000 {
+                                std::fs::metadata(&path)
+                                    .ok()
+                                    .and_then(|m| {
+                                        let kbps = (m.len().saturating_mul(8)) / track.duration_ms;
+                                        u32::try_from(kbps).ok().filter(|&k| k > 0 && k < 2000)
+                                    })
+                            } else {
+                                None
+                            };
+                            let quality = file_state.honest_quality_label(&track.source, computed_kbps);
                             shared.duration_ms.store(track.duration_ms, Ordering::Relaxed);
                             shared.frames_played.store(0, Ordering::Relaxed);
                             shared.seek_base_ms.store(0, Ordering::Relaxed);
@@ -1122,6 +1149,7 @@ fn decoder_thread_loop(
                     ext,
                     fallback_path,
                     seek_enabled,
+                    bitrate_kbps,
                     mut track,
                     autoplay,
                     ack,
@@ -1137,7 +1165,7 @@ fn decoder_thread_loop(
                             if track.duration_ms == 0 && probed_dur > 0 {
                                 track.duration_ms = probed_dur;
                             }
-                            let quality = file_state.honest_quality_label(&track.source);
+                            let quality = file_state.honest_quality_label(&track.source, bitrate_kbps);
                             shared.duration_ms.store(track.duration_ms, Ordering::Relaxed);
                             shared.frames_played.store(0, Ordering::Relaxed);
                             shared.seek_base_ms.store(0, Ordering::Relaxed);
@@ -1418,6 +1446,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn formats_honest_quality_labels_for_premium_and_standard_streams() {
+        assert_eq!(
+            format_quality_label("AAC", false, 44_100, None, Some(256), "youtube"),
+            "AAC · 256 kbps / 44.1 kHz (YTM Premium)"
+        );
+        assert_eq!(
+            format_quality_label("AAC", false, 44_100, None, Some(129), "youtube"),
+            "AAC · 129 kbps / 44.1 kHz (YouTube Stream · Lossy)"
+        );
+        assert_eq!(
+            format_quality_label("AAC", false, 44_100, None, Some(256), "spotify"),
+            "AAC · 256 kbps / 44.1 kHz (Spotify Match · YTM Premium)"
+        );
+    }
+
+    #[test]
     fn resampler_upsamples_mono_44100_to_stereo_48000() {
         let mut resampler = StereoResampler::new(44_100, 48_000);
         let input: Vec<f32> = (0..441).map(|i| (i as f32 / 441.0).sin()).collect();
@@ -1655,15 +1699,14 @@ fn fft_broadcaster_loop(
         let focused = shared.ui_focused.load(Ordering::Relaxed);
         let has_overlays = glow_slot.lock().ok().map(|g| g.is_some()).unwrap_or(false)
             || lyrics_slot.lock().ok().map(|g| g.is_some()).unwrap_or(false);
+        let need_fft = (visible && focused) || has_overlays;
 
-        let sleep_ms = if visible && (focused || has_overlays) {
-            16 // Full 60Hz when active or overlays visible
+        let sleep_ms = if need_fft {
+            16 // Full 60Hz only when main window is actively focused or an overlay is enabled
         } else if visible {
-            33 // 30Hz when visible side-by-side without focus
-        } else if has_overlays {
-            16 // Overlays still active while main minimized
+            250 // 4Hz position-only heartbeat when unfocused in the background
         } else {
-            250 // 4Hz lightweight position heartbeat when main hidden & no overlays
+            500 // 2Hz lightweight heartbeat when minimized/hidden without overlays
         };
 
         thread::sleep(Duration::from_millis(sleep_ms));
@@ -1689,8 +1732,8 @@ fn fft_broadcaster_loop(
             }
         }
 
-        // Skip FFT + heavy spectrum IPC for main window when minimized/hidden without overlays
-        if !visible && !has_overlays {
+        // Skip FFT + heavy spectrum IPC whenever main UI is unfocused/hidden and no overlays are active
+        if !need_fft {
             if is_playing || was_playing {
                 was_playing = is_playing;
                 let frame = AudioFrame {
@@ -1736,7 +1779,11 @@ fn fft_broadcaster_loop(
                 spectrum: metrics.spectrum,
             };
             send_audio_frame(
-                if visible { Some(&channel_slot) } else { None },
+                if visible && focused {
+                    Some(&channel_slot)
+                } else {
+                    None
+                },
                 &glow_slot,
                 &lyrics_slot,
                 &frame,
@@ -1761,7 +1808,16 @@ fn fft_broadcaster_loop(
                 beat: metrics.beat,
                 spectrum: metrics.spectrum,
             };
-            send_audio_frame(Some(&channel_slot), &glow_slot, &lyrics_slot, &frame);
+            send_audio_frame(
+                if visible && focused {
+                    Some(&channel_slot)
+                } else {
+                    None
+                },
+                &glow_slot,
+                &lyrics_slot,
+                &frame,
+            );
         }
     }
 }

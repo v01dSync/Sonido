@@ -1,5 +1,6 @@
 <script lang="ts">
   import ProviderLogo from "./ProviderLogo.svelte";
+  import { upgradeCoverUrl } from "../artwork";
   import type { PlaylistSummary, SyncedLibraryPayload, TrackInfo } from "../types";
 
   interface Props {
@@ -211,7 +212,7 @@
             onclick={() => onPlayTrackItem(song)}
           >
             <img
-              src={song.coverUrl || sonidoLogo}
+              src={upgradeCoverUrl(song.coverUrl) || sonidoLogo}
               alt={song.title}
               loading="lazy"
               decoding="async"
@@ -297,7 +298,7 @@
             onclick={() => onPlayTrackItem(item)}
           >
             <img
-              src={item.coverUrl || sonidoLogo}
+              src={upgradeCoverUrl(item.coverUrl) || sonidoLogo}
               alt={item.title}
               loading="lazy"
               decoding="async"
@@ -329,7 +330,7 @@
             onclick={() => onOpenSyncedPlaylist(pl)}
           >
             <img
-              src={pl.coverUrl || sonidoLogo}
+              src={upgradeCoverUrl(pl.coverUrl) || sonidoLogo}
               alt={pl.title}
               loading="lazy"
               decoding="async"
@@ -398,7 +399,7 @@
             onclick={() => onPlayTrackItem(item)}
           >
             <img
-              src={item.coverUrl || sonidoLogo}
+              src={upgradeCoverUrl(item.coverUrl) || sonidoLogo}
               alt={item.title}
               loading="lazy"
               decoding="async"
@@ -515,7 +516,7 @@
             class:active={currentTrack?.id === item.id}
             onclick={() => onPlayTrackIndex(idx)}
           >
-            <img src={item.coverUrl || sonidoLogo} alt={item.title} loading="lazy" decoding="async" />
+            <img src={upgradeCoverUrl(item.coverUrl) || sonidoLogo} alt={item.title} loading="lazy" decoding="async" />
             <div class="pick-meta">
               <strong>{item.title}</strong>
               <span>{item.artist}</span>

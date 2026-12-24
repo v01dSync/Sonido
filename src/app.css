@@ -80,8 +80,9 @@
   --danger-text: #141519;
 }
 
-/* Low-End Smooth Mode (Off by default): disables GPU blur & heavy elevation */
-:root[data-low-end="true"] {
+/* Low-End Smooth Mode & Unfocused/Background Mode: suspend GPU blurs & continuous animations */
+:root[data-low-end="true"],
+:root[data-background="true"] {
   --glass-blur: none;
   --glass-blur-soft: none;
   --glass-shadow: 0 4px 12px rgba(0, 0, 0, 0.22);
@@ -94,7 +95,8 @@
   --bg-card-hover: #21242b;
 }
 
-:root[data-theme="light"][data-low-end="true"] {
+:root[data-theme="light"][data-low-end="true"],
+:root[data-theme="light"][data-background="true"] {
   --bg-panel: #f6f7f9;
   --bg-popover: #ffffff;
   --bg-glass: #ffffff;
@@ -102,6 +104,10 @@
   --bg-card: #ffffff;
   --bg-card-hover: #eef0f4;
   --glass-border: rgba(18, 20, 26, 0.10);
+}
+
+:root[data-background="true"] * {
+  animation-play-state: paused !important;
 }
 
 :where(button) {

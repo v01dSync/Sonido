@@ -83,6 +83,14 @@ jobs:
           $pkg | ConvertTo-Json -Depth 10 | Set-Content -Path $pkgPath -Encoding UTF8
           $conf | ConvertTo-Json -Depth 16 | Set-Content -Path $confPath -Encoding UTF8
 
+          if (Test-Path "CHANGELOG.md") {
+            $clRaw = Get-Content "CHANGELOG.md" -Raw
+            if ($clRaw -match '(?m)^##\s+Latest Release\b') {
+              $clUpdated = $clRaw -replace '(?m)^##\s+Latest Release\b', "## $tag"
+              Set-Content -Path "CHANGELOG.md" -Value $clUpdated -Encoding UTF8
+            }
+          }
+
           "build_version=$buildVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
         env:
@@ -105,14 +113,41 @@ jobs:
 
           $prevTag = git describe --tags --abbrev=0 --exclude="$tag" 2>$null
           if ($LASTEXITCODE -eq 0 -and $prevTag) {
-            $changes = git log "$prevTag..HEAD" --pretty=format:"- %s (%h)"
+            $commitLines = git log "$prevTag..HEAD" --pretty=format:"- %s (%h)"
           } else {
-            $changes = git log -n 10 --pretty=format:"- %s (%h)"
+            $commitLines = git log -n 10 --pretty=format:"- %s (%h)"
           }
-          if (-not $changes) {
-            $changesText = "- Automated release build from commit ``$shortSha``"
+          $commitsText = if ($commitLines) { ($commitLines -join "`n") } else { "- Automated release build from commit ``$shortSha``" }
+
+          $curatedNotes = ""
+          if (Test-Path "CHANGELOG.md") {
+            $clLines = Get-Content "CHANGELOG.md"
+            $capture = $false
+            $buf = @()
+            foreach ($line in $clLines) {
+              if ($line -match '^##\s+') {
+                if ($capture) { break }
+                $capture = $true
+                continue
+              }
+              if ($capture) {
+                $buf += $line
+              }
+            }
+            $curatedNotes = ($buf -join "`n").Trim()
+          }
+
+          if ($curatedNotes) {
+            $updaterNotes = $curatedNotes
+            $changesText = @(
+              $curatedNotes
+              ""
+              "### Commits in this release"
+              $commitsText
+            ) -join "`n"
           } else {
-            $changesText = ($changes -join "`n")
+            $updaterNotes = "### Changes`n$commitsText"
+            $changesText = $commitsText
           }
 
           New-Item -ItemType Directory -Force -Path "release-assets" | Out-Null
@@ -140,7 +175,7 @@ jobs:
               $sigText = (Get-Content $sigFile.FullName -Raw).Trim()
               $manifest = [ordered]@{
                 version = $version
-                notes = "Sonido $tag`n`n$changesText"
+                notes = $updaterNotes
                 pub_date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
                 platforms = [ordered]@{
                   "windows-x86_64" = [ordered]@{

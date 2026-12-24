@@ -1,5 +1,6 @@
 <script lang="ts">
   import ProviderLogo from "./ProviderLogo.svelte";
+  import { upgradeCoverUrl } from "../artwork";
   import type { RepeatMode } from "../playbackOrder";
   import type {
     ColorPalette,
@@ -121,7 +122,9 @@
     return mapped;
   });
 
-  const heroArt = $derived(currentTrack?.coverUrl || queue[0]?.coverUrl || sonidoLogo);
+  const heroArt = $derived(
+    upgradeCoverUrl(currentTrack?.coverUrl) || upgradeCoverUrl(queue[0]?.coverUrl) || sonidoLogo,
+  );
 
   function handleHeroShuffle() {
     if (queue.length === 0) {
@@ -289,7 +292,7 @@
           >
             <img
               class="row-thumb"
-              src={entry.song.coverUrl || sonidoLogo}
+              src={upgradeCoverUrl(entry.song.coverUrl) || sonidoLogo}
               alt={entry.song.title}
             />
             <div class="row-copy">
@@ -374,7 +377,7 @@
             >
               <img
                 class="row-thumb"
-                src={item.track.coverUrl || sonidoLogo}
+                src={upgradeCoverUrl(item.track.coverUrl) || sonidoLogo}
                 alt={item.track.title}
                 referrerpolicy="no-referrer"
               />
@@ -510,7 +513,7 @@
               >
                 <img
                   class="row-thumb"
-                  src={item.coverUrl || sonidoLogo}
+                  src={upgradeCoverUrl(item.coverUrl) || sonidoLogo}
                   alt={item.title}
                   referrerpolicy="no-referrer"
                 />
@@ -546,7 +549,7 @@
       <div class="playlist-grid">
         {#each visiblePlaylists as pl (pl.provider + ":" + pl.id)}
           <button type="button" class="playlist-card" onclick={() => onOpenPlaylist(pl)}>
-            <img src={pl.coverUrl || sonidoLogo} alt={pl.title} referrerpolicy="no-referrer" />
+            <img src={upgradeCoverUrl(pl.coverUrl) || sonidoLogo} alt={pl.title} referrerpolicy="no-referrer" />
             <div class="playlist-card-meta">
               <strong>{pl.title}</strong>
               <span class="sub-with-logo">

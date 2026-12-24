@@ -622,6 +622,10 @@ impl AudioCacheManager {
                     cached: true,
                 });
                 track.cached = true;
+                track.cover_url = track
+                    .cover_url
+                    .as_deref()
+                    .map(crate::sources::search::upgrade_artwork_url);
                 if track.source_id.as_deref().unwrap_or("").is_empty() {
                     track.source_id = Some(entry.key.clone());
                 }

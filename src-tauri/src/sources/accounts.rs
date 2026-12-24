@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use crate::models::{
     AccountProviderStatus, AccountsSummary, PlaylistSummary, SyncedLibraryPayload, TrackInfo,
 };
-use crate::sources::search::search_ytm_innertube;
+use crate::sources::search::{search_ytm_innertube, upgrade_artwork_url};
 
 pub const SPOTIFY_REDIRECT_URI: &str = "http://127.0.0.1:43821/callback";
 pub const SPOTIFY_CALLBACK_ADDR: &str = "127.0.0.1:43821";
@@ -111,6 +111,10 @@ impl AccountsManager {
             ..Default::default()
         };
         if let Some(ref ytm) = stored.youtube_music {
+            crate::sources::puller::set_ytm_session(Some((
+                ytm.cookie_header.clone(),
+                ytm.sapisid.clone(),
+            )));
             runtime.ytm_status = AccountProviderStatus {
                 connected: true,
                 display_name: ytm.display_name.clone(),
@@ -197,6 +201,7 @@ impl AccountsManager {
     }
 
     pub fn disconnect_youtube_music(&self) -> SyncedLibraryPayload {
+        crate::sources::puller::set_ytm_session(None);
         {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.stored.youtube_music = None;
@@ -237,12 +242,14 @@ impl AccountsManager {
             verify_ytm_account(client, &cookie_header, &sapisid).await?;
 
         let session = YtmSession {
-            cookie_header,
-            sapisid,
+            cookie_header: cookie_header.clone(),
+            sapisid: sapisid.clone(),
             display_name: display_name.clone(),
             handle: handle.clone(),
             avatar_url: avatar_url.clone(),
         };
+
+        crate::sources::puller::set_ytm_session(Some((cookie_header, sapisid)));
 
         {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1301,7 +1308,7 @@ pub async fn fetch_spotify_oembed_thumb(client: &reqwest::Client, track_id: &str
     let v: Value = resp.json().await.ok()?;
     v.get("thumbnail_url")
         .and_then(|u| u.as_str())
-        .map(|s| s.to_string())
+        .map(upgrade_artwork_url)
         .filter(|s| !s.is_empty())
 }
 
@@ -1473,10 +1480,14 @@ pub fn parse_spotify_embed_html(
         .get("coverArt")
         .and_then(|c| c.get("sources"))
         .and_then(|s| s.as_array())
-        .and_then(|arr| arr.first())
+        .and_then(|arr| {
+            arr.iter()
+                .max_by_key(|src| src.get("width").and_then(|w| w.as_u64()).unwrap_or(0))
+                .or_else(|| arr.first())
+        })
         .and_then(|src| src.get("url"))
         .and_then(|u| u.as_str())
-        .map(|s| s.to_string());
+        .map(upgrade_artwork_url);
 
     let mut tracks = Vec::new();
     if let Some(list) = entity.get("trackList").and_then(|l| l.as_array()) {
@@ -1907,10 +1918,14 @@ pub fn parse_spotify_playlists_json(root: &Value) -> Vec<PlaylistSummary> {
         let cover_url = item
             .get("images")
             .and_then(|x| x.as_array())
-            .and_then(|arr| arr.first())
+            .and_then(|arr| {
+                arr.iter()
+                    .max_by_key(|img| img.get("width").and_then(|w| w.as_u64()).unwrap_or(0))
+                    .or_else(|| arr.first())
+            })
             .and_then(|img| img.get("url"))
             .and_then(|u| u.as_str())
-            .map(|s| s.to_string());
+            .map(upgrade_artwork_url);
         let track_count = item
             .get("tracks")
             .and_then(|t| t.get("total"))
@@ -1959,10 +1974,14 @@ pub fn parse_spotify_track_json(v: &Value) -> Option<TrackInfo> {
         .get("album")
         .and_then(|a| a.get("images"))
         .and_then(|i| i.as_array())
-        .and_then(|arr| arr.first())
+        .and_then(|arr| {
+            arr.iter()
+                .max_by_key(|img| img.get("width").and_then(|w| w.as_u64()).unwrap_or(0))
+                .or_else(|| arr.first())
+        })
         .and_then(|img| img.get("url"))
         .and_then(|u| u.as_str())
-        .map(|s| s.to_string());
+        .map(upgrade_artwork_url);
     let duration_ms = v.get("duration_ms").and_then(|d| d.as_u64()).unwrap_or(0);
 
     Some(TrackInfo {
@@ -3037,7 +3056,7 @@ fn extract_best_thumbnail(v: Option<&Value>) -> Option<String> {
         .last()
         .and_then(|t| t.get("url"))
         .and_then(|u| u.as_str())
-        .map(|s| s.to_string())
+        .map(upgrade_artwork_url)
 }
 
 fn parse_mm_ss_ms(raw: &str) -> Option<u64> {

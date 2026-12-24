@@ -15,6 +15,7 @@
     posMs: number;
     offsetMs: number;
     isPlaying: boolean;
+    paused?: boolean;
     beat: number;
     bass: number;
     spectrum: number[];
@@ -42,6 +43,7 @@
     posMs,
     offsetMs,
     isPlaying,
+    paused = false,
     beat,
     bass,
     spectrum: _spectrum = [],
@@ -186,7 +188,7 @@
   }
 
   $effect(() => {
-    if (theme !== "constellation" || !starCanvas) return;
+    if (paused || theme !== "constellation" || !starCanvas) return;
     const canvas = starCanvas;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
@@ -598,9 +600,11 @@
   });
 
   $effect(() => {
-    if (theme !== "messages") {
-      prevTrackHeight = 0;
-      chatOffsetY = 0;
+    if (paused || theme !== "messages") {
+      if (theme !== "messages") {
+        prevTrackHeight = 0;
+        chatOffsetY = 0;
+      }
       return;
     }
     let raf = 0;
@@ -663,9 +667,11 @@
   });
 
   $effect(() => {
-    if (theme !== "code") {
-      codeScrollY = 0;
-      codePanX = 0;
+    if (paused || theme !== "code") {
+      if (theme !== "code") {
+        codeScrollY = 0;
+        codePanX = 0;
+      }
       return;
     }
     let raf = 0;

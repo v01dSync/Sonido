@@ -60,8 +60,15 @@ const SPOTIFY_LOGIN_WINDOW_LABEL: &str = "spotify-login";
 impl AppState {
     fn resolver_status(&self) -> ResolverStatus {
         let (cache_bytes, cache_files, cache_limit_bytes, auto_cache_plays) = self.cache.stats();
+        let direct_streamer = if crate::sources::puller::has_ytm_session()
+            && crate::sources::puller::has_ytm_cipher_bridge()
+        {
+            String::from("YTM Premium WebRemix + VisionOS + Piped")
+        } else {
+            String::from("Native Rust InnerTube + Piped")
+        };
         ResolverStatus {
-            direct_streamer: String::from("Native Rust InnerTube + Piped"),
+            direct_streamer,
             cache_bytes,
             cache_files,
             cache_limit_bytes,
@@ -934,6 +941,10 @@ async fn play_track(
         if track.cover_url.is_none() {
             track.cover_url = saved_meta.and_then(|m| m.cover_url);
         }
+        track.cover_url = track
+            .cover_url
+            .as_deref()
+            .map(crate::sources::search::upgrade_artwork_url);
         spawn_palette_refresh(app.clone(), &state, track.clone());
         spawn_lyrics_refresh(app, &state, track.clone());
         state.media.update_metadata(&track);
@@ -954,6 +965,10 @@ async fn play_track(
             }
         }
     }
+    track.cover_url = track
+        .cover_url
+        .as_deref()
+        .map(crate::sources::search::upgrade_artwork_url);
 
     // Cloud / on-demand track: check LRU cache by video_id or track.id
     let video_id = resolve_video_id(&state.http, &track).await?;
@@ -1007,6 +1022,7 @@ async fn play_track(
                 resolved.ext,
                 Some(final_path),
                 Some(seek_enabled),
+                resolved.bitrate_kbps,
                 track,
             )?;
             state.media.update_playback(snap.is_playing, snap.position_ms);
@@ -1229,6 +1245,11 @@ fn record_track_listen(
 }
 
 #[tauri::command]
+fn submit_ytm_cipher_result(req_id: u64, url: Option<String>, error: Option<String>) {
+    crate::sources::puller::submit_ytm_cipher_result(req_id, url, error);
+}
+
+#[tauri::command]
 fn clear_audio_cache(app: AppHandle, state: State<'_, AppState>) -> Result<ResolverStatus, String> {
     state.cache.clear()?;
     let status = state.resolver_status();
@@ -1267,6 +1288,10 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
             media.init(app.handle());
+            let cipher_app = app.handle().clone();
+            crate::sources::puller::register_ytm_cipher_emitter(move |req| {
+                let _ = cipher_app.emit("sonido://ytm-cipher-req", &req);
+            });
 
             let app_data = app
                 .path()
@@ -1320,8 +1345,10 @@ pub fn run() {
             let app_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 loop {
-                    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
-                    reassert_glow_topmost(&app_handle);
+                    tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
+                    if app_handle.get_webview_window(GLOW_WINDOW_LABEL).is_some() {
+                        reassert_glow_topmost(&app_handle);
+                    }
                 }
             });
             Ok(())
@@ -1408,6 +1435,7 @@ pub fn run() {
             set_download_config,
             record_track_listen,
             clear_audio_cache,
+            submit_ytm_cipher_result,
             get_discord_rpc_status,
             set_discord_rpc_config,
         ])
