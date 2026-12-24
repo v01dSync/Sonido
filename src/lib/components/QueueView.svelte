@@ -38,6 +38,8 @@
     onClearDownloads: () => void;
     onPlayTrackItem: (track: TrackInfo) => void;
     onPlayIndex: (index: number) => void;
+    onRemoveQueueIndex: (index: number) => void;
+    onClearQueue: () => void;
     onToggleShuffle: () => void;
     onCycleRepeat: () => void;
     onToggleAutoQueue: () => void;
@@ -76,6 +78,8 @@
     onClearDownloads,
     onPlayTrackItem,
     onPlayIndex,
+    onRemoveQueueIndex,
+    onClearQueue,
     onToggleShuffle,
     onCycleRepeat,
     onToggleAutoQueue,
@@ -252,15 +256,27 @@
   </div>
 
   {#if activeSourceTab === "queue"}
-    <!-- Sort Toolbar -->
+    <!-- Sort & Clear Toolbar -->
     <div class="queue-toolbar">
-      <button
-        type="button"
-        class="sort-pill"
-        onclick={() => (sortMode = sortMode === "added" ? "title" : "added")}
-      >
-        {sortMode === "added" ? "Order added ↑" : "Title A–Z ↑"}
-      </button>
+      <div class="queue-toolbar-left">
+        <button
+          type="button"
+          class="sort-pill"
+          onclick={() => (sortMode = sortMode === "added" ? "title" : "added")}
+        >
+          {sortMode === "added" ? "Order added ↑" : "Title A–Z ↑"}
+        </button>
+
+        {#if queue.length > 0}
+          <button
+            type="button"
+            class="sort-pill danger"
+            onclick={onClearQueue}
+          >
+            Clear Queue
+          </button>
+        {/if}
+      </div>
 
       <span class="count-label">
         {#if isFetchingAutoQueue}
@@ -284,42 +300,52 @@
       <div class="track-list">
         {#each sortedItems as entry (entry.song.id + entry.originalIndex)}
           {@const active = currentTrack?.id === entry.song.id}
-          <button
-            type="button"
-            class="track-row"
-            class:active
-            onclick={() => onPlayIndex(entry.originalIndex)}
-          >
-            <img
-              class="row-thumb"
-              src={upgradeCoverUrl(entry.song.coverUrl) || sonidoLogo}
-              alt={entry.song.title}
-            />
-            <div class="row-copy">
-              <strong>{entry.song.title}</strong>
-              <span>
-                {entry.song.artist}{entry.song.album ? ` · ${entry.song.album}` : ""}
-              </span>
-            </div>
-
-            <span class="row-dur">{formatMs(entry.song.durationMs)}</span>
-
-            <div class="row-status">
-              {#if active && isPlaying}
-                <span class="eq-bars" aria-hidden="true">
-                  <i></i><i></i><i></i>
+          <div class="track-row track-row-split queue-row" class:active>
+            <button
+              type="button"
+              class="track-row-main queue-row-main"
+              onclick={() => onPlayIndex(entry.originalIndex)}
+            >
+              <img
+                class="row-thumb"
+                src={upgradeCoverUrl(entry.song.coverUrl) || sonidoLogo}
+                alt={entry.song.title}
+              />
+              <div class="row-copy">
+                <strong>{entry.song.title}</strong>
+                <span>
+                  {entry.song.artist}{entry.song.album ? ` · ${entry.song.album}` : ""}
                 </span>
-              {:else if active}
-                <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor">
-                  <path d="M7 5h3.5v14H7zm6.5 0H17v14h-3.5z" />
-                </svg>
-              {:else}
-                <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor">
-                  <path d="M8 5v14l11-7z" />
-                </svg>
-              {/if}
-            </div>
-          </button>
+              </div>
+
+              <span class="row-dur">{formatMs(entry.song.durationMs)}</span>
+
+              <div class="row-status">
+                {#if active && isPlaying}
+                  <span class="eq-bars" aria-hidden="true">
+                    <i></i><i></i><i></i>
+                  </span>
+                {:else if active}
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor">
+                    <path d="M7 5h3.5v14H7zm6.5 0H17v14h-3.5z" />
+                  </svg>
+                {:else}
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor">
+                    <path d="M8 5v14l11-7z" />
+                  </svg>
+                {/if}
+              </div>
+            </button>
+            <button
+              type="button"
+              class="row-action-btn"
+              title="Remove from queue"
+              aria-label={`Remove ${entry.song.title} from queue`}
+              onclick={() => onRemoveQueueIndex(entry.originalIndex)}
+            >
+              ✕
+            </button>
+          </div>
         {/each}
       </div>
     {/if}
@@ -1097,5 +1123,20 @@
   .row-action-btn:disabled {
     opacity: 0.55;
     cursor: default;
+  }
+
+  .queue-toolbar-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .sort-pill.danger:hover {
+    border-color: rgba(248, 113, 113, 0.5);
+    color: #fca5a5;
+  }
+
+  .queue-row-main {
+    grid-template-columns: 44px 1fr auto 24px;
   }
 </style>

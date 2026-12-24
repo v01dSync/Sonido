@@ -2,19 +2,23 @@
 
 ## Latest Release
 
-### Audio & Streaming
-- Added YouTube Music Premium `256 kbps` AAC (`itag 141`) playback via authenticated `WEB_REMIX` + sandboxed `base.js` cipher/`n` bridge, with automatic fallback for Free accounts.
-- Added truthful bitrate and stream tier labels in Now Playing (`YTM Premium`, `Spotify Match · YTM Premium`, or `YouTube Stream · Lossy`).
+### Queue Management
+- Added a **Clear Queue** button in the queue toolbar to empty the queue and stop playback cleanly.
+- Added a **Remove (`✕`)** button on every queued track row to remove specific songs without disrupting playback.
+- Playing a different song (or playlist/mix) now clears the previous queue first and starts fresh from the new selection.
+- Removed the numeric queue count badge from the Queue & Library sidebar button.
 
-### Performance & Background Playback
-- Eliminated background PC lag by removing global `ABOVE_NORMAL_PRIORITY_CLASS` and `timeBeginPeriod(1)` overhead while keeping EcoQoS disabled for glitch-free audio.
-- Gated 60 Hz FFT computation, heavy `requestAnimationFrame` loops, and Liquid Glass GPU blurs to focused foreground usage, pausing idle overlay redraws cleanly.
+### Now Playing
+- Hid the redundant bottom player dock while viewing **Now Playing** so the stage expands cleanly.
+- Added a volume slider with mute/unmute toggle and live percentage readout directly inside **Now Playing**.
 
-### Artwork & UI
-- Upgraded YouTube Music, Google CDN, Apple/iTunes, and Spotify cover art to crisp `1200×1200` hi-res across Home, Queue, Downloads, and Now Playing (including cached tracks).
-
-### Updates & Release Notes
-- Added built-in Changelog below **Settings → Software Updates**, a one-time **What's New** popup on first open after updating, and synced release notes on GitHub Releases.
+### Appearance & Custom Background
+- Added **Custom Background & Blur** in **Settings**: upload a PNG/JPG/WebP/GIF wallpaper (large images auto-resize for smooth saving) with **Reset to Album Art**.
+- Uploading a custom background automatically switches to it and resets blur to `0%`.
+- Added a **Background Blur** toggle that reveals a `0%`–`100%` blur slider bar and works on both custom backgrounds and dynamic album art.
 
 ## Previous Updates
-- Background tab stutter fixes, Liquid Glass UI polish, Cinema Stage Messages & Code IDE themes, and GitHub Beta templates.
+- YTM Premium `256 kbps` AAC (`itag 141`) playback via authenticated `WEB_REMIX` + sandboxed `base.js` cipher/`n` bridge, with truthful bitrate/tier labels.
+- Background PC lag fixes: removed global `ABOVE_NORMAL_PRIORITY_CLASS` and `timeBeginPeriod(1)`, gated 60 Hz FFT / RAF / GPU blur work strictly to focused foreground usage, and idled overlays when paused.
+- Upgraded YouTube Music, Google CDN, Apple/iTunes, and Spotify cover art to crisp `1200×1200` hi-res across Home, Queue, Downloads, and Now Playing.
+- Added in-app Changelog under **Settings → Software Updates**, a one-time **What's New** popup after updates, and synced GitHub Release notes.

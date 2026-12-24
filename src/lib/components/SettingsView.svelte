@@ -15,6 +15,9 @@
   interface Props {
     themeMode: "dark" | "light";
     lowEndMode: boolean;
+    customBgUrl: string | null;
+    bgBlurEnabled: boolean;
+    bgBlurPercent: number;
     audioDevices: AudioDeviceInfo[];
     preferredDevice: string | null;
     resolverStatus: ResolverStatus | null;
@@ -26,6 +29,9 @@
     isConnectingSpotify: boolean;
     onSetTheme: (mode: "dark" | "light") => void;
     onSetLowEnd: (enabled: boolean) => void;
+    onSetCustomBg: (dataUrl: string | null) => void;
+    onSetBgBlurEnabled: (enabled: boolean) => void;
+    onSetBgBlurPercent: (percent: number) => void;
     onSelectAudioDevice: (name: string) => void;
     onRefreshDevices: () => void;
     onClearCache: () => void;
@@ -54,6 +60,9 @@
   let {
     themeMode,
     lowEndMode,
+    customBgUrl,
+    bgBlurEnabled,
+    bgBlurPercent,
     audioDevices,
     preferredDevice,
     resolverStatus,
@@ -65,6 +74,9 @@
     isConnectingSpotify,
     onSetTheme,
     onSetLowEnd,
+    onSetCustomBg,
+    onSetBgBlurEnabled,
+    onSetBgBlurPercent,
     onSelectAudioDevice,
     onRefreshDevices,
     onClearCache,
@@ -91,7 +103,64 @@
   }: Props = $props();
 
   let pasteOpen = $state(false);
+  let bgFileInputEl = $state<HTMLInputElement | null>(null);
+  let bgUploadError = $state<string | null>(null);
+  let isProcessingBg = $state(false);
   const changelogReleases = getChangelogReleases();
+
+  async function fileToOptimizedDataUrl(file: File): Promise<string> {
+    const rawDataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result ?? ""));
+      reader.onerror = () => reject(new Error("Could not read selected image file."));
+      reader.readAsDataURL(file);
+    });
+    if (file.size <= 1_800_000) {
+      return rawDataUrl;
+    }
+    return await new Promise<string>((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        const maxSide = 1920;
+        const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
+        const w = Math.max(1, Math.round(img.width * scale));
+        const h = Math.max(1, Math.round(img.height * scale));
+        const canvas = document.createElement("canvas");
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          resolve(rawDataUrl);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, w, h);
+        resolve(canvas.toDataURL("image/jpeg", 0.86));
+      };
+      img.onerror = () => resolve(rawDataUrl);
+      img.src = rawDataUrl;
+    });
+  }
+
+  async function handleBgFileChange(e: Event) {
+    const input = e.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = "";
+    if (!file) return;
+    if (!file.type.startsWith("image/")) {
+      bgUploadError = "Please select a valid image file (PNG, JPG, WebP, or GIF).";
+      return;
+    }
+    bgUploadError = null;
+    isProcessingBg = true;
+    try {
+      const dataUrl = await fileToOptimizedDataUrl(file);
+      onSetCustomBg(dataUrl);
+    } catch (err) {
+      bgUploadError = String(err);
+    } finally {
+      isProcessingBg = false;
+    }
+  }
   const latestRelease = changelogReleases[0] ?? null;
   const incomingGroups = $derived(parseReleaseNotesBody(appUpdate.releaseNotes, "Incoming Changes"));
   let pasteName = $state("");
@@ -379,6 +448,97 @@
         >
           <span class="knob"></span>
         </button>
+      </div>
+    </div>
+
+    <!-- Customizable Background & Blur -->
+    <div class="glass-card span-wide">
+      <div class="card-top">
+        <div>
+          <h3>Custom Background &amp; Blur</h3>
+          <p>
+            Upload your own wallpaper image (blur automatically resets to 0% on upload). Blur control works on both custom backgrounds and dynamic album art.
+          </p>
+        </div>
+        <div class="bg-actions-row">
+          <input
+            bind:this={bgFileInputEl}
+            type="file"
+            accept="image/*"
+            class="hidden-file-input"
+            onchange={handleBgFileChange}
+          />
+          <button
+            type="button"
+            class="glass-btn primary"
+            disabled={isProcessingBg}
+            onclick={() => bgFileInputEl?.click()}
+          >
+            {isProcessingBg ? "Loading..." : customBgUrl ? "Change Background" : "Upload Background"}
+          </button>
+          {#if customBgUrl}
+            <button
+              type="button"
+              class="glass-btn"
+              onclick={() => {
+                bgUploadError = null;
+                onSetCustomBg(null);
+              }}
+            >
+              Reset to Album Art
+            </button>
+          {/if}
+        </div>
+      </div>
+
+      {#if customBgUrl}
+        <div class="bg-preview-row">
+          <div
+            class="bg-preview-thumb"
+            style={`background-image: url('${customBgUrl}'); filter: ${bgBlurEnabled ? `blur(${Math.round((bgBlurPercent / 100) * 18)}px)` : "none"};`}
+          ></div>
+          <span class="dl-hint">Custom background active. Toggle blur below to soften or keep crisp.</span>
+        </div>
+      {/if}
+
+      {#if bgUploadError}
+        <p class="dl-hint update-err">{bgUploadError}</p>
+      {/if}
+
+      <div class="bg-blur-controls">
+        <div class="card-row">
+          <div>
+            <strong>Background Blur</strong>
+            <p class="bg-sub">Applies to whichever background is currently shown.</p>
+          </div>
+          <button
+            type="button"
+            class="ios-switch"
+            class:on={bgBlurEnabled}
+            aria-label="Toggle Background Blur"
+            aria-pressed={bgBlurEnabled}
+            onclick={() => onSetBgBlurEnabled(!bgBlurEnabled)}
+          >
+            <span class="knob"></span>
+          </button>
+        </div>
+
+        {#if bgBlurEnabled}
+          <div class="bg-blur-slider-row">
+            <span class="bg-blur-label">Blur amount</span>
+            <input
+              class="bg-blur-slider"
+              type="range"
+              min="0"
+              max="100"
+              step="1"
+              value={bgBlurPercent}
+              aria-label="Background blur percentage"
+              oninput={(e) => onSetBgBlurPercent(Number((e.currentTarget as HTMLInputElement).value))}
+            />
+            <span class="bg-blur-pct">{bgBlurPercent}%</span>
+          </div>
+        {/if}
       </div>
     </div>
 
@@ -1990,5 +2150,80 @@
     color: var(--text-secondary);
     font-size: 0.76rem;
     line-height: 1.45;
+  }
+
+  .hidden-file-input {
+    display: none;
+  }
+
+  .bg-actions-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .bg-preview-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding-top: 2px;
+  }
+
+  .bg-preview-thumb {
+    width: 96px;
+    height: 54px;
+    border-radius: 10px;
+    border: 1px solid var(--glass-border-strong);
+    background-size: cover;
+    background-position: center;
+    flex-shrink: 0;
+    overflow: hidden;
+  }
+
+  .bg-blur-controls {
+    padding-top: 10px;
+    border-top: 1px solid var(--glass-border);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .bg-sub {
+    margin: 2px 0 0;
+    font-size: 0.75rem;
+    color: var(--text-secondary);
+  }
+
+  .bg-blur-slider-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 12px;
+    border-radius: 14px;
+    background: var(--bg-glass-pill);
+    border: 1px solid var(--glass-border);
+  }
+
+  .bg-blur-label {
+    font-size: 0.76rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+
+  .bg-blur-slider {
+    flex: 1;
+    accent-color: var(--slider-fill);
+    cursor: pointer;
+  }
+
+  .bg-blur-pct {
+    min-width: 38px;
+    text-align: right;
+    font-size: 0.76rem;
+    font-weight: 700;
+    color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
   }
 </style>

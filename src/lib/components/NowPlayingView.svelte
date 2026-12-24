@@ -33,6 +33,8 @@
     onCycleRepeat: () => void;
     onToggleAutoQueue: () => void;
     onSeekCommitMs: (ms: number) => void;
+    volume: number;
+    onVolumeChange: (val: number) => void;
     onOpenLyrics: () => void;
     onOpenCinemaStage: () => void;
     formatMs: (ms: number) => string;
@@ -63,10 +65,27 @@
     onCycleRepeat,
     onToggleAutoQueue,
     onSeekCommitMs,
+    volume,
+    onVolumeChange,
     onOpenLyrics,
     onOpenCinemaStage,
     formatMs,
   }: Props = $props();
+
+  let prevNonZeroVolume = 0.8;
+  $effect(() => {
+    if (volume > 0.02) {
+      prevNonZeroVolume = volume;
+    }
+  });
+
+  function toggleMute() {
+    if (volume <= 0.01) {
+      onVolumeChange(prevNonZeroVolume > 0.02 ? prevNonZeroVolume : 0.8);
+    } else {
+      onVolumeChange(0);
+    }
+  }
 
   const progressRatio = $derived(durationMs > 0 ? Math.min(1, Math.max(0, positionMs / durationMs)) : 0);
 
@@ -258,6 +277,40 @@
 
         <button type="button" class="glass-pill-btn" onclick={onOpenLyrics}>Lyrics</button>
         <button type="button" class="glass-pill-btn" onclick={onOpenCinemaStage}>Cinema Stage</button>
+      </div>
+
+      <!-- Volume Slider Control -->
+      <div class="np-volume-row">
+        <button
+          type="button"
+          class="np-vol-btn"
+          onclick={toggleMute}
+          title={volume <= 0.01 ? "Unmute" : "Mute"}
+          aria-label={volume <= 0.01 ? "Unmute" : "Mute"}
+        >
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" stroke-linejoin="round" />
+            {#if volume <= 0.01}
+              <path d="m22 9-6 6M16 9l6 6" stroke-linecap="round" />
+            {:else if volume < 0.5}
+              <path d="M15.54 8.46a5 5 0 0 1 0 7.07" stroke-linecap="round" />
+            {:else}
+              <path d="M15.54 8.46a5 5 0 0 1 0 7.07" stroke-linecap="round" />
+              <path d="M19.07 4.93a10 10 0 0 1 0 14.14" stroke-linecap="round" />
+            {/if}
+          </svg>
+        </button>
+        <input
+          class="np-vol-slider"
+          type="range"
+          min="0"
+          max="1"
+          step="0.01"
+          value={volume}
+          aria-label="Volume"
+          oninput={(e) => onVolumeChange(Number((e.currentTarget as HTMLInputElement).value))}
+        />
+        <span class="np-vol-pct">{Math.round(volume * 100)}%</span>
       </div>
 
       <!-- Subtle Monochrome Frosted Spectrum Strip -->
@@ -527,6 +580,46 @@
     background: var(--text-primary);
     min-height: 3px;
     transition: height 0.08s ease-out;
+  }
+
+  .np-volume-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 12px;
+    border-radius: 999px;
+    background: var(--bg-glass-pill);
+    border: 1px solid var(--glass-border);
+    max-width: 280px;
+  }
+
+  .np-vol-btn {
+    width: 24px;
+    height: 24px;
+    display: grid;
+    place-items: center;
+    color: var(--text-secondary);
+    flex-shrink: 0;
+  }
+
+  .np-vol-btn:hover {
+    color: var(--text-primary);
+  }
+
+  .np-vol-slider {
+    flex: 1;
+    accent-color: var(--slider-fill);
+    cursor: pointer;
+    height: 4px;
+  }
+
+  .np-vol-pct {
+    min-width: 34px;
+    text-align: right;
+    font-size: 0.72rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
   }
 
   @media (max-width: 820px) {

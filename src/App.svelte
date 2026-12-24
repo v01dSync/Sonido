@@ -116,9 +116,18 @@
   const storedShuffle = typeof localStorage !== "undefined" ? localStorage.getItem("sonido_shuffle_enabled") : null;
   const storedRepeat = typeof localStorage !== "undefined" ? localStorage.getItem("sonido_repeat_mode") : null;
   const storedAutoQueue = typeof localStorage !== "undefined" ? localStorage.getItem("sonido_auto_queue_enabled") : null;
+  const storedCustomBg = typeof localStorage !== "undefined" ? localStorage.getItem("sonido_custom_bg") : null;
+  const storedBgBlurEnabled = typeof localStorage !== "undefined" ? localStorage.getItem("sonido_bg_blur_enabled") : null;
+  const storedBgBlurPct = typeof localStorage !== "undefined" ? localStorage.getItem("sonido_bg_blur_percent") : null;
+  const parsedBlurPct = storedBgBlurPct !== null ? Number(storedBgBlurPct) : NaN;
 
   let themeMode = $state<"dark" | "light">(storedTheme === "light" ? "light" : "dark");
   let lowEndMode = $state<boolean>(storedLowEnd === "true");
+  let customBgUrl = $state<string | null>(storedCustomBg || null);
+  let bgBlurEnabled = $state<boolean>(storedBgBlurEnabled !== null ? storedBgBlurEnabled === "true" : true);
+  let bgBlurPercent = $state<number>(
+    Number.isFinite(parsedBlurPct) ? Math.min(100, Math.max(0, Math.round(parsedBlurPct))) : 80,
+  );
   let sidebarExpanded = $state<boolean>(storedSidebar === "true");
   let shuffleEnabled = $state<boolean>(storedShuffle === "true");
   let repeatMode = $state<RepeatMode>(
@@ -341,6 +350,39 @@
       // ignore storage errors
     }
   });
+
+  $effect(() => {
+    try {
+      if (customBgUrl) {
+        localStorage.setItem("sonido_custom_bg", customBgUrl);
+      } else {
+        localStorage.removeItem("sonido_custom_bg");
+      }
+    } catch {
+      errorMsg = "Background image is too large to save permanently. Try a smaller image.";
+    }
+  });
+
+  $effect(() => {
+    try {
+      localStorage.setItem("sonido_bg_blur_enabled", bgBlurEnabled ? "true" : "false");
+      localStorage.setItem("sonido_bg_blur_percent", String(bgBlurPercent));
+    } catch {
+      // ignore storage errors
+    }
+  });
+
+  const effectiveBgBlurPx = $derived(
+    bgBlurEnabled ? Math.round((Math.min(100, Math.max(0, bgBlurPercent)) / 100) * 90) : 0,
+  );
+
+  function handleSetCustomBg(dataUrl: string | null) {
+    customBgUrl = dataUrl;
+    if (dataUrl) {
+      bgBlurEnabled = false;
+      bgBlurPercent = 0;
+    }
+  }
 
   $effect(() => {
     try {
@@ -627,14 +669,45 @@
   }
 
   async function handlePlaySearchResult(track: TrackInfo) {
-    const idx = appendTracks([track]);
-    if (idx >= 0) {
-      await playQueueIndex(idx);
-    }
+    queue = [track];
+    shuffleOrder = shuffleEnabled ? buildShuffleOrder([track.id], track.id) : [];
+    currentIndex = -1;
+    await playQueueIndex(0);
   }
 
   function handleQueueSearchResult(track: TrackInfo) {
     appendTracks([track]);
+  }
+
+  async function handleClearQueue() {
+    queue = [];
+    shuffleOrder = [];
+    currentIndex = -1;
+    await handleStop();
+  }
+
+  async function handleRemoveFromQueue(index: number) {
+    if (index < 0 || index >= queue.length) return;
+    const removed = queue[index];
+    const nextQueue = queue.filter((_, i) => i !== index);
+    if (nextQueue.length === 0) {
+      await handleClearQueue();
+      return;
+    }
+
+    const wasCurrent = index === currentIndex;
+    queue = nextQueue;
+    if (shuffleEnabled) {
+      shuffleOrder = shuffleOrder.filter((id) => id !== removed.id);
+    }
+
+    if (index < currentIndex) {
+      currentIndex = Math.max(0, currentIndex - 1);
+    } else if (wasCurrent) {
+      const nextIdx = Math.min(index, nextQueue.length - 1);
+      currentIndex = -1;
+      await playQueueIndex(nextIdx);
+    }
   }
 
   function handlePlayNextTrack(track: TrackInfo) {
@@ -764,17 +837,18 @@
         [ordered[i], ordered[j]] = [ordered[j], ordered[i]];
       }
     }
-    const startIdx = appendTracks(ordered);
+    queue = ordered;
+    currentIndex = -1;
     if (shuffle) {
       shuffleEnabled = true;
       shuffleOrder = buildShuffleOrder(
         queue.map((t) => t.id),
-        startIdx >= 0 ? queue[startIdx]?.id ?? null : null,
+        queue[0]?.id ?? null,
       );
+    } else {
+      shuffleOrder = [];
     }
-    if (startIdx >= 0) {
-      await playQueueIndex(startIdx);
-    }
+    await playQueueIndex(0);
   }
 
   function handleQueuePlaylistTracks(tracks: TrackInfo[]) {
@@ -1011,10 +1085,15 @@
     positionMs = 0;
   }
 
+  async function setAppVolume(val: number) {
+    const clamped = Math.min(1, Math.max(0, val));
+    volume = clamped;
+    await setVolume(clamped);
+  }
+
   async function handleVolumeInput(e: Event) {
     const val = Number((e.target as HTMLInputElement).value);
-    volume = val;
-    await setVolume(val);
+    await setAppVolume(val);
   }
 
   function handleSeekInput(e: Event) {
@@ -1741,12 +1820,14 @@
 <div
   class="app-shell"
   class:drop-active={isDraggingOver}
+  class:hide-dock={activeTab === "stage"}
   style={`--art-1: ${palette.hexes[0] ?? "#f5f5f7"}; --art-2: ${palette.hexes[1] ?? "#d1d1d6"}`}
 >
-  {#if !lowEndMode && uiVisible && uiFocused}
+  {#if (!lowEndMode || customBgUrl) && uiVisible && uiFocused}
     <div
       class="ambient-backdrop"
-      style={`background-image: url('${coverFor(currentTrack) || sonidoLogo}');`}
+      class:custom-bg={Boolean(customBgUrl)}
+      style={`background-image: url('${customBgUrl || coverFor(currentTrack) || sonidoLogo}'); filter: ${effectiveBgBlurPx > 0 ? `blur(${effectiveBgBlurPx}px) saturate(115%)` : "none"}; inset: ${effectiveBgBlurPx > 0 ? "-12%" : "0"}; transform: translate3d(0, 0, 0) scale(${effectiveBgBlurPx > 0 ? 1.08 : 1});`}
       aria-hidden="true"
     ></div>
   {/if}
@@ -2116,11 +2197,6 @@
           <span class="nav-ico">☰</span>
           {#if sidebarExpanded}
             <span>Queue &amp; Library</span>
-            {#if queue.length > 0}
-              <span class="nav-badge">{queue.length}</span>
-            {/if}
-          {:else if queue.length > 0}
-            <span class="nav-badge compact">{queue.length}</span>
           {/if}
         </button>
         <button
@@ -2428,6 +2504,8 @@
           onCycleRepeat={handleCycleRepeat}
           onToggleAutoQueue={toggleAutoQueue}
           onSeekCommitMs={handleSeekCommitMs}
+          {volume}
+          onVolumeChange={setAppVolume}
           onOpenLyrics={() => (activeTab = "lyrics")}
           onOpenCinemaStage={() => openCinemaStage()}
           {formatMs}
@@ -2473,6 +2551,8 @@
           onClearDownloads={handleClearCache}
           onPlayTrackItem={handlePlaySearchResult}
           onPlayIndex={playQueueIndex}
+          onRemoveQueueIndex={handleRemoveFromQueue}
+          onClearQueue={handleClearQueue}
           onToggleShuffle={() => toggleShuffle(true)}
           onCycleRepeat={handleCycleRepeat}
           onToggleAutoQueue={toggleAutoQueue}
@@ -2622,6 +2702,9 @@
         <SettingsView
           {themeMode}
           {lowEndMode}
+          {customBgUrl}
+          {bgBlurEnabled}
+          {bgBlurPercent}
           {audioDevices}
           {preferredDevice}
           {resolverStatus}
@@ -2633,6 +2716,9 @@
           {isConnectingSpotify}
           onSetTheme={(m) => (themeMode = m)}
           onSetLowEnd={(v) => (lowEndMode = v)}
+          onSetCustomBg={handleSetCustomBg}
+          onSetBgBlurEnabled={(v) => (bgBlurEnabled = v)}
+          onSetBgBlurPercent={(v) => (bgBlurPercent = Math.min(100, Math.max(0, Math.round(v))))}
           onSelectAudioDevice={selectAudioDevice}
           onRefreshDevices={refreshAudioDevices}
           onClearCache={handleClearCache}
@@ -2661,6 +2747,7 @@
     </main>
   </div>
 
+  {#if activeTab !== "stage"}
   <!-- Screen 1 Inspired Floating Frosted Pill Player Dock -->
   <footer class="floating-dock">
     <div class="seek-row">
@@ -2803,6 +2890,7 @@
       </div>
     </div>
   </footer>
+  {/if}
 </div>
 {/if}
 
@@ -2874,13 +2962,16 @@
     overflow: hidden;
   }
 
+  .app-shell.hide-dock {
+    grid-template-rows: 64px 1fr;
+  }
+
   .ambient-backdrop {
     position: absolute;
     inset: -12%;
     z-index: 0;
     background-size: cover;
     background-position: center;
-    filter: blur(72px) saturate(115%);
     opacity: 0.22;
     pointer-events: none;
     transform: translate3d(0, 0, 0) scale(1.08);
@@ -2888,9 +2979,16 @@
     contain: strict;
   }
 
+  .ambient-backdrop.custom-bg {
+    opacity: 0.72;
+  }
+
   :global(:root[data-theme="light"]) .ambient-backdrop {
     opacity: 0.14;
-    filter: blur(78px) saturate(110%);
+  }
+
+  :global(:root[data-theme="light"]) .ambient-backdrop.custom-bg {
+    opacity: 0.56;
   }
 
   :where(.app-shell > :not(.ambient-backdrop)) {
@@ -3225,16 +3323,6 @@
     border-radius: 14px;
   }
 
-  .nav-badge.compact {
-    position: absolute;
-    top: 3px;
-    right: 3px;
-    margin-left: 0;
-    font-size: 0.6rem;
-    padding: 1px 5px;
-    line-height: 1.2;
-  }
-
   .rail-footer {
     margin-top: auto;
     display: flex;
@@ -3287,15 +3375,6 @@
     width: 18px;
     text-align: center;
     font-size: 0.96rem;
-  }
-
-  .nav-badge {
-    margin-left: auto;
-    font-size: 0.7rem;
-    padding: 2px 7px;
-    border-radius: 999px;
-    background: var(--accent-soft);
-    color: var(--text-primary);
   }
 
   .rail-queue {
