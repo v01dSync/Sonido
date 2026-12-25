@@ -15,6 +15,7 @@
   import {
     clearAudioCache,
     clearCustomBackground,
+    clearQueuedNext,
     connectSpotifyAccount,
     connectSpotifyCookie,
     connectYtmCookies,
@@ -34,6 +35,7 @@
     getGlowConfig,
     getLyricsConfig,
     getMonitors,
+    getPlaybackConfig,
     getPlaybackState,
     getPlaylistTracks,
     getResolverStatus,
@@ -46,7 +48,9 @@
     pickAudioFiles,
     pickAudioFolder,
     playTrack,
+    prefetchLyrics,
     prefetchTrack,
+    queueNextTrack,
     recordTrackListen,
     refreshTasteRecommendations,
     removeDownloadedTrack,
@@ -60,6 +64,7 @@
     setEqConfig,
     setGlowConfig,
     setLyricsConfig,
+    setPlaybackConfig,
     setPlaying,
     setSpotifyClientId,
     setUiVisibility,
@@ -104,11 +109,13 @@
     LyricsConfig,
     LyricsTrack,
     MonitorInfo,
+    PlaybackConfig,
     PlaylistSummary,
     ResolverStatus,
     SearchSourceMode,
     SyncedLibraryPayload,
     TrackInfo,
+    TrackTransitionEvent,
     AppUpdateState,
   } from "./lib/types";
 
@@ -175,6 +182,15 @@
 
   let resolverStatus = $state<ResolverStatus | null>(null);
   let discordRpcStatus = $state<DiscordRpcStatus | null>(null);
+  let playbackConfig = $state<PlaybackConfig>({
+    gaplessEnabled: true,
+    crossfadeEnabled: false,
+    crossfadeSecs: 4,
+    loudnessNormEnabled: false,
+    loudnessTargetDb: -14,
+  });
+  let stagedNextTrackId: string | null = null;
+  let stagingNextInFlight = false;
   let appUpdate = $state<AppUpdateState>({
     currentVersion: "0.1.0",
     phase: "idle",
@@ -306,6 +322,8 @@
   let uiFocused = $state(typeof document !== "undefined" ? document.hasFocus() : true);
   let lyricsScrollEl = $state<HTMLDivElement | null>(null);
   let lastScrolledLine = -1;
+  let lastLyricsTrackId: string | null = null;
+  let bufferedLyrics: LyricsTrack | null = null;
   let lyricsRafId = 0;
   let cinemaOpen = $state(false);
   let cinemaTheme = $state<CinemaTheme>("constellation");
@@ -513,10 +531,85 @@
     } else {
       shuffleOrder = [];
     }
+    resetStagedNext(true);
   }
 
   function handleCycleRepeat() {
     repeatMode = cycleRepeatMode(repeatMode);
+    if (repeatMode === "one") {
+      resetStagedNext(true);
+    } else if (currentIndex >= 0 && isPlaying) {
+      void stageUpcomingIfNeeded(currentIndex, true);
+    }
+  }
+
+  function resetStagedNext(clearEngine = true) {
+    stagedNextTrackId = null;
+    if (clearEngine) {
+      clearQueuedNext().catch(() => {});
+    }
+  }
+
+  async function stageUpcomingIfNeeded(activeIdx: number, force = false) {
+    if (
+      (!playbackConfig.gaplessEnabled && !playbackConfig.crossfadeEnabled) ||
+      repeatMode === "one" ||
+      queue.length <= 1 ||
+      activeIdx < 0
+    ) {
+      if (stagedNextTrackId !== null) resetStagedNext(true);
+      return;
+    }
+
+    const order = getActivePlaybackOrder();
+    const { nextIndex } = getNextTrackIndex({
+      queueLength: queue.length,
+      currentIndex: activeIdx,
+      order,
+      repeatMode,
+      reason: "auto",
+    });
+
+    if (nextIndex === null || nextIndex === activeIdx) {
+      if (stagedNextTrackId !== null) resetStagedNext(true);
+      return;
+    }
+
+    const nextTrack = queue[nextIndex];
+    if (!nextTrack || nextTrack.isDemo) return;
+
+    const isInstantLocal = nextTrack.source === "local" || nextTrack.cached;
+    const remainingMs = durationMs > 0 ? durationMs - positionMs : Infinity;
+    const withinStageWindow = isInstantLocal || remainingMs <= 25_000 || durationMs <= 30_000;
+    if (!force && !withinStageWindow) return;
+    if (!force && stagedNextTrackId === nextTrack.id) return;
+    if (stagingNextInFlight) return;
+
+    stagingNextInFlight = true;
+    try {
+      void prefetchLyrics(nextTrack).catch(() => {});
+      await queueNextTrack(nextTrack);
+      stagedNextTrackId = nextTrack.id;
+    } catch {
+      // Fall back to regular end-of-track advance if staging fails
+    } finally {
+      stagingNextInFlight = false;
+    }
+  }
+
+  async function handleUpdatePlaybackConfig(patch: Partial<PlaybackConfig>) {
+    const next: PlaybackConfig = { ...playbackConfig, ...patch };
+    playbackConfig = next;
+    try {
+      playbackConfig = await setPlaybackConfig(next);
+      if (!playbackConfig.gaplessEnabled && !playbackConfig.crossfadeEnabled) {
+        resetStagedNext(true);
+      } else if (currentIndex >= 0 && isPlaying) {
+        void stageUpcomingIfNeeded(currentIndex, true);
+      }
+    } catch (e) {
+      errorMsg = String(e);
+    }
   }
 
   function prefetchUpcomingIfNeeded(activeIdx: number) {
@@ -531,8 +624,11 @@
     });
     if (nextIndex !== null && nextIndex !== activeIdx) {
       const nextTrack = queue[nextIndex];
-      if (nextTrack && nextTrack.source !== "local" && !nextTrack.isDemo && !nextTrack.cached) {
-        prefetchTrack(nextTrack).catch(() => {});
+      if (nextTrack && !nextTrack.isDemo) {
+        prefetchLyrics(nextTrack).catch(() => {});
+        if (nextTrack.source !== "local" && !nextTrack.cached) {
+          prefetchTrack(nextTrack).catch(() => {});
+        }
       }
     }
   }
@@ -657,6 +753,7 @@
     if (idx < 0 || idx >= queue.length) return;
     const seq = ++playSeq;
     errorMsg = null;
+    resetStagedNext(false);
     const track = queue[idx];
     playedHistoryKeys.add(normalizeSongKey(track.title, track.artist));
     listenTrackId = track.id;
@@ -665,10 +762,21 @@
     listenLastTickPerf = performance.now();
     currentIndex = idx;
     currentTrack = track;
+    if (lyrics?.trackId !== track.id) {
+      lyrics = null;
+      lastScrolledLine = -1;
+      lastLyricsTrackId = null;
+    }
     isPlaying = false;
     isStopped = false;
     positionMs = 0;
+    lastFramePosMs = 0;
+    lastFramePerf = performance.now();
+    smoothPosMs = 0;
     durationMs = track.durationMs;
+    if (lyricsScrollEl) {
+      lyricsScrollEl.scrollTop = 0;
+    }
     isBuffering = track.source !== "local" && !track.isDemo && !track.cached;
     try {
       const snap = await playTrack(track);
@@ -678,6 +786,7 @@
 
       prefetchUpcomingIfNeeded(idx);
       maybeTopUpAutoplay(idx, track);
+      void stageUpcomingIfNeeded(idx, false);
     } catch (e) {
       if (seq === playSeq) {
         errorMsg = String(e);
@@ -704,12 +813,16 @@
     queue = [];
     shuffleOrder = [];
     currentIndex = -1;
+    resetStagedNext(true);
     await handleStop();
   }
 
   async function handleRemoveFromQueue(index: number) {
     if (index < 0 || index >= queue.length) return;
     const removed = queue[index];
+    if (stagedNextTrackId === removed.id) {
+      resetStagedNext(true);
+    }
     const nextQueue = queue.filter((_, i) => i !== index);
     if (nextQueue.length === 0) {
       await handleClearQueue();
@@ -755,6 +868,10 @@
         currentTrack?.id ?? null,
         track.id,
       );
+    }
+    resetStagedNext(true);
+    if (currentIndex >= 0 && isPlaying) {
+      void stageUpcomingIfNeeded(currentIndex, false);
     }
   }
 
@@ -1506,6 +1623,8 @@
   $effect(() => {
     if (activeTab !== "lyrics" || !lyricsScrollEl) return;
     if (activeLyricIndex < 0 || activeLyricIndex === lastScrolledLine) return;
+    const isFreshTrack = lyrics?.trackId !== lastLyricsTrackId;
+    lastLyricsTrackId = lyrics?.trackId ?? null;
     lastScrolledLine = activeLyricIndex;
     const el = lyricsScrollEl.querySelector<HTMLElement>(`[data-line-idx="${activeLyricIndex}"]`);
     if (el) {
@@ -1514,7 +1633,7 @@
         el.offsetTop - lyricsScrollEl.clientHeight / 2 + el.clientHeight / 2;
       lyricsScrollEl.scrollTo({
         top: Math.max(0, targetTop),
-        behavior: lowEndMode ? "auto" : "smooth",
+        behavior: lowEndMode || isFreshTrack ? "auto" : "smooth",
       });
     }
   });
@@ -1617,6 +1736,9 @@
     getEqState().then((eq) => {
       if (!disposed) eqState = eq;
     }).catch(() => {});
+    getPlaybackConfig().then((cfg) => {
+      if (!disposed) playbackConfig = cfg;
+    }).catch(() => {});
     getAccountsLibrary().then((lib) => {
       if (!disposed) accountsLibrary = lib;
     }).catch(() => {});
@@ -1642,8 +1764,18 @@
       palette = event.payload;
     });
     const unlistenLyricsPromise = listen<LyricsTrack>("sonido://lyrics", (event) => {
+      if (currentTrack && event.payload.trackId !== currentTrack.id) {
+        // Buffer lyrics that arrive slightly ahead of sonido://track-transition
+        bufferedLyrics = event.payload;
+        return;
+      }
+      bufferedLyrics = null;
+      const isNewTrack = event.payload.trackId !== lastLyricsTrackId;
       lyrics = event.payload;
       lastScrolledLine = -1;
+      if (isNewTrack && lyricsScrollEl) {
+        lyricsScrollEl.scrollTop = 0;
+      }
     });
     const unlistenLyricsCfgPromise = listen<LyricsConfig>("sonido://lyrics-config", (event) => {
       lyricsConfig = event.payload;
@@ -1651,6 +1783,58 @@
     const unlistenMonitorsPromise = listen<MonitorInfo[]>("sonido://monitors-updated", (event) => {
       monitors = event.payload;
     });
+    const unlistenTransitionPromise = listen<TrackTransitionEvent>(
+      "sonido://track-transition",
+      (event) => {
+        const nextTrack = event.payload.track;
+        stagedNextTrackId = null;
+        playedHistoryKeys.add(normalizeSongKey(nextTrack.title, nextTrack.artist));
+        listenTrackId = nextTrack.id;
+        listenAccumMs = 0;
+        listenRecorded = false;
+        listenLastTickPerf = performance.now();
+        if (bufferedLyrics?.trackId === nextTrack.id) {
+          lyrics = bufferedLyrics;
+          bufferedLyrics = null;
+          lastScrolledLine = -1;
+          lastLyricsTrackId = null;
+        } else if (lyrics?.trackId !== nextTrack.id) {
+          lyrics = null;
+          lastScrolledLine = -1;
+          lastLyricsTrackId = null;
+        }
+        lastFramePosMs = event.payload.snapshot.positionMs;
+        lastFramePerf = performance.now();
+        smoothPosMs = event.payload.snapshot.positionMs;
+        if (lyricsScrollEl) {
+          lyricsScrollEl.scrollTop = 0;
+        }
+        applySnapshot(event.payload.snapshot);
+        // Zero-race safeguard: sync lyrics directly from backend if transition event won the race
+        if (!lyrics || lyrics.trackId !== nextTrack.id || lyrics.source === "Loading") {
+          getCurrentLyrics()
+            .then((lyr) => {
+              if (
+                !disposed &&
+                lyr &&
+                lyr.trackId === nextTrack.id &&
+                currentTrack?.id === nextTrack.id &&
+                (lyr.lines.length > 0 || !lyrics || lyrics.trackId !== nextTrack.id)
+              ) {
+                lyrics = lyr;
+                lastScrolledLine = -1;
+              }
+            })
+            .catch(() => {});
+        }
+        refreshResolverStatus();
+        if (currentIndex >= 0) {
+          prefetchUpcomingIfNeeded(currentIndex);
+          maybeTopUpAutoplay(currentIndex, nextTrack);
+          void stageUpcomingIfNeeded(currentIndex, false);
+        }
+      },
+    );
 
     let pollTick = 0;
     const endCheckTimer = window.setInterval(async () => {
@@ -1664,6 +1848,15 @@
       const snap = await getPlaybackState();
       if (snap.playbackError && !errorMsg) {
         errorMsg = snap.playbackError;
+      }
+
+      if (
+        snap.isPlaying &&
+        !isBuffering &&
+        currentIndex >= 0 &&
+        (playbackConfig.gaplessEnabled || playbackConfig.crossfadeEnabled)
+      ) {
+        void stageUpcomingIfNeeded(currentIndex, false);
       }
 
       const nowPerf = performance.now();
@@ -1845,6 +2038,7 @@
       unlistenLyricsPromise.then((u) => u());
       unlistenLyricsCfgPromise.then((u) => u());
       unlistenMonitorsPromise.then((u) => u());
+      unlistenTransitionPromise.then((u) => u());
       unlistenAccountsPromise.then((u) => u());
       unlistenDownloadsPromise.then((u) => u());
       disposeCipherBridge();
@@ -2696,7 +2890,9 @@
                     ? "KINETIC SYNC"
                     : lyrics?.syncMode === "plain"
                       ? "PLAIN LYRICS"
-                      : "NO LYRICS"}
+                      : lyrics?.source === "Loading"
+                        ? "LOADING..."
+                        : "NO LYRICS"}
               </span>
               {#if lyrics && lyrics.source !== "None"}
                 <span class="lyrics-source">via {lyrics.source}</span>
@@ -2779,7 +2975,11 @@
               <div class="lyrics-empty">Search a song in Discover or add local files to start synced lyrics.</div>
             {:else if !activeDisplayLyrics || activeDisplayLyrics.lines.length === 0}
               <div class="lyrics-empty">
-                No lyrics found for <strong>{currentTrack.title}</strong>. Try Refresh or place a matching <code>.lrc</code> file alongside local tracks.
+                {#if activeDisplayLyrics?.source === "Loading"}
+                  Loading synced lyrics for <strong>{currentTrack.title}</strong>...
+                {:else}
+                  No lyrics found for <strong>{currentTrack.title}</strong>. Try Refresh or place a matching <code>.lrc</code> file alongside local tracks.
+                {/if}
               </div>
             {:else if activeDisplayLyrics.syncMode === "plain"}
               {#each activeDisplayLyrics.lines as line, idx (idx)}
@@ -2830,6 +3030,7 @@
           {preferredDevice}
           {resolverStatus}
           {discordRpcStatus}
+          {playbackConfig}
           {appUpdate}
           {eqState}
           {accountsLibrary}
@@ -2849,6 +3050,7 @@
           onSetDownloadConfig={handleSetDownloadConfig}
           onSetDiscordRpcConfig={handleSetDiscordRpcConfig}
           onRefreshDiscordRpcStatus={refreshDiscordRpcStatus}
+          onUpdatePlaybackConfig={handleUpdatePlaybackConfig}
           onCheckUpdate={() => runAppUpdate(false)}
           onOpenWhatsNew={() => openWhatsNewModal(appUpdate.currentVersion, true)}
           onUpdateEqConfig={handleUpdateEqConfig}
@@ -4004,7 +4206,7 @@
     cursor: pointer;
     transform: scale(0.985);
     transform-origin: left center;
-    transition: transform 0.25s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.25s ease, background 0.2s ease;
+    transition: transform 0.14s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.14s ease, background 0.14s ease;
   }
 
   .lyric-line.past {

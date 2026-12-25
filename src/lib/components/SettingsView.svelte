@@ -11,6 +11,7 @@
     EqStateResponse,
     GlowConfig,
     MonitorInfo,
+    PlaybackConfig,
     ResolverStatus,
     SyncedLibraryPayload,
   } from "../types";
@@ -27,6 +28,7 @@
     preferredDevice: string | null;
     resolverStatus: ResolverStatus | null;
     discordRpcStatus: DiscordRpcStatus | null;
+    playbackConfig: PlaybackConfig;
     appUpdate: AppUpdateState;
     eqState: EqStateResponse;
     accountsLibrary: SyncedLibraryPayload;
@@ -46,6 +48,7 @@
     onSetDownloadConfig: (maxBytes?: number, autoCachePlays?: number) => Promise<void>;
     onSetDiscordRpcConfig: (config: DiscordRpcConfig) => Promise<void>;
     onRefreshDiscordRpcStatus: () => void;
+    onUpdatePlaybackConfig: (patch: Partial<PlaybackConfig>) => Promise<void>;
     onCheckUpdate: () => Promise<void>;
     onOpenWhatsNew?: () => void;
     onUpdateEqConfig: (config: EqConfig) => void;
@@ -77,6 +80,7 @@
     preferredDevice,
     resolverStatus,
     discordRpcStatus,
+    playbackConfig,
     appUpdate,
     eqState,
     accountsLibrary,
@@ -96,6 +100,7 @@
     onSetDownloadConfig,
     onSetDiscordRpcConfig,
     onRefreshDiscordRpcStatus,
+    onUpdatePlaybackConfig,
     onCheckUpdate,
     onOpenWhatsNew,
     onUpdateEqConfig,
@@ -169,6 +174,11 @@
     { label: "5 GB", bytes: 5 * 1024 * 1024 * 1024 },
   ];
   const AUTO_SAVE_PLAY_OPTIONS = [2, 3, 5];
+  const LOUDNESS_TARGETS = [
+    { label: "Quiet (-16 dB)", db: -16 },
+    { label: "Normal (-14 dB)", db: -14 },
+    { label: "Loud (-11 dB)", db: -11 },
+  ];
 
   let customSizeInput = $state("");
   let customSizeUnit = $state<"MB" | "GB">("GB");
@@ -630,6 +640,115 @@
               {/if}
             </button>
           {/each}
+        {/if}
+      </div>
+    </div>
+
+    <!-- Playback Transitions & Loudness Normalization -->
+    <div class="glass-card span-wide">
+      <div class="card-top">
+        <div>
+          <div class="eq-title-row">
+            <h3>Playback Transitions &amp; Loudness</h3>
+            <span
+              class="eq-badge"
+              class:active={playbackConfig.gaplessEnabled || playbackConfig.crossfadeEnabled || playbackConfig.loudnessNormEnabled}
+            >
+              {playbackConfig.gaplessEnabled || playbackConfig.crossfadeEnabled || playbackConfig.loudnessNormEnabled ? "ACTIVE" : "ALL OFF"}
+            </span>
+          </div>
+          <p>
+            Gapless is on by default for seamless playback; Crossfade and Loudness Normalization start off.
+          </p>
+        </div>
+      </div>
+
+      <div class="bg-blur-controls">
+        <div class="card-row">
+          <div>
+            <strong>Gapless Playback</strong>
+            <p class="bg-sub">Transitions straight into the next track with zero silence or buffer reset.</p>
+          </div>
+          <button
+            type="button"
+            class="ios-switch"
+            class:on={playbackConfig.gaplessEnabled}
+            aria-label="Toggle Gapless Playback"
+            aria-pressed={playbackConfig.gaplessEnabled}
+            onclick={() => onUpdatePlaybackConfig({ gaplessEnabled: !playbackConfig.gaplessEnabled })}
+          >
+            <span class="knob"></span>
+          </button>
+        </div>
+      </div>
+
+      <div class="bg-blur-controls">
+        <div class="card-row">
+          <div>
+            <strong>Crossfade</strong>
+            <p class="bg-sub">Blends outgoing and incoming tracks with an equal-power curve (skipped on Repeat One and short tracks under 10s).</p>
+          </div>
+          <button
+            type="button"
+            class="ios-switch"
+            class:on={playbackConfig.crossfadeEnabled}
+            aria-label="Toggle Crossfade"
+            aria-pressed={playbackConfig.crossfadeEnabled}
+            onclick={() => onUpdatePlaybackConfig({ crossfadeEnabled: !playbackConfig.crossfadeEnabled })}
+          >
+            <span class="knob"></span>
+          </button>
+        </div>
+
+        {#if playbackConfig.crossfadeEnabled}
+          <div class="bg-blur-slider-row">
+            <span class="bg-blur-label">Crossfade length</span>
+            <input
+              class="bg-blur-slider"
+              type="range"
+              min="1"
+              max="12"
+              step="0.5"
+              value={playbackConfig.crossfadeSecs}
+              aria-label="Crossfade duration in seconds"
+              oninput={(e) => onUpdatePlaybackConfig({ crossfadeSecs: Number((e.currentTarget as HTMLInputElement).value) })}
+            />
+            <span class="bg-blur-pct">{playbackConfig.crossfadeSecs.toFixed(1)}s</span>
+          </div>
+        {/if}
+      </div>
+
+      <div class="bg-blur-controls">
+        <div class="card-row">
+          <div>
+            <strong>Loudness Normalization</strong>
+            <p class="bg-sub">Balances volume across songs using YouTube loudness metadata and local ReplayGain / R128 tags (clamped -18 to +6 dB).</p>
+          </div>
+          <button
+            type="button"
+            class="ios-switch"
+            class:on={playbackConfig.loudnessNormEnabled}
+            aria-label="Toggle Loudness Normalization"
+            aria-pressed={playbackConfig.loudnessNormEnabled}
+            onclick={() => onUpdatePlaybackConfig({ loudnessNormEnabled: !playbackConfig.loudnessNormEnabled })}
+          >
+            <span class="knob"></span>
+          </button>
+        </div>
+
+        {#if playbackConfig.loudnessNormEnabled}
+          <div class="dl-pills">
+            {#each LOUDNESS_TARGETS as target (target.db)}
+              <button
+                type="button"
+                class="dl-pill"
+                class:active={Math.abs(playbackConfig.loudnessTargetDb - target.db) < 0.25}
+                onclick={() => onUpdatePlaybackConfig({ loudnessTargetDb: target.db })}
+              >
+                {target.label}
+              </button>
+            {/each}
+          </div>
         {/if}
       </div>
     </div>

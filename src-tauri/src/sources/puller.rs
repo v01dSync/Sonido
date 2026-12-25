@@ -33,6 +33,7 @@ pub struct ResolvedStream {
     pub ext: String,
     pub content_length: Option<u64>,
     pub bitrate_kbps: Option<u32>,
+    pub loudness_db: Option<f32>,
     pub headers: HashMap<String, String>,
     pub video_id: String,
 }
@@ -532,6 +533,7 @@ async fn extract_innertube_web_remix(
             ext: String::from("m4a"),
             content_length: cand.content_length,
             bitrate_kbps: cand.bitrate_kbps,
+            loudness_db: cand.loudness_db,
             headers,
             video_id: video_id.to_string(),
         },
@@ -726,7 +728,17 @@ struct WebRemixCandidate {
     s: String,
     content_length: Option<u64>,
     bitrate_kbps: Option<u32>,
+    loudness_db: Option<f32>,
     itag: Option<u64>,
+}
+
+/// Extracts relative track loudness (dB relative to YouTube's -14 LUFS reference) from InnerTube JSON.
+pub fn extract_loudness_db(fmt: Option<&Value>, root: &Value) -> Option<f32> {
+    fmt.and_then(|f| f.get("loudnessDb"))
+        .or_else(|| root.pointer("/playerConfig/audioConfig/loudnessDb"))
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .filter(|v| v.is_finite() && (-40.0..=20.0).contains(v))
 }
 
 fn percent_decode_form(input: &str) -> String {
@@ -817,6 +829,7 @@ fn pick_best_m4a_or_cipher(root: &Value) -> Option<WebRemixCandidate> {
                     .or_else(|| v.as_u64())
             });
             let itag = fmt.get("itag").and_then(|v| v.as_u64());
+            let loudness_db = extract_loudness_db(Some(fmt), root);
             Some((
                 bitrate,
                 WebRemixCandidate {
@@ -825,6 +838,7 @@ fn pick_best_m4a_or_cipher(root: &Value) -> Option<WebRemixCandidate> {
                     s,
                     content_length,
                     bitrate_kbps,
+                    loudness_db,
                     itag,
                 },
             ))
@@ -916,6 +930,16 @@ async fn call_innertube_player_inner(
         reason.to_string()
     })?;
 
+    let loudness_db = root
+        .pointer("/streamingData/adaptiveFormats")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .find(|f| f.get("itag").and_then(|i| i.as_u64()) == itag)
+        })
+        .and_then(|fmt| extract_loudness_db(Some(fmt), &root))
+        .or_else(|| extract_loudness_db(None, &root));
+
     let mut headers = HashMap::new();
     headers.insert(String::from("User-Agent"), user_agent.to_string());
 
@@ -925,6 +949,7 @@ async fn call_innertube_player_inner(
             ext: String::from("m4a"),
             content_length,
             bitrate_kbps,
+            loudness_db,
             headers,
             video_id: video_id.to_string(),
         },
@@ -1036,6 +1061,7 @@ async fn extract_with_piped(
                         ext: String::from("m4a"),
                         content_length: stream.content_length,
                         bitrate_kbps,
+                        loudness_db: None,
                         headers: HashMap::new(),
                         video_id: video_id.to_string(),
                     });
@@ -1049,6 +1075,21 @@ async fn extract_with_piped(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extracts_loudness_db_from_format_or_audio_config() {
+        let root_fmt = json!({
+            "playerConfig": { "audioConfig": { "loudnessDb": 1.2 } },
+            "streamingData": { "adaptiveFormats": [{ "itag": 141, "loudnessDb": 3.5 }] }
+        });
+        let fmt = &root_fmt["streamingData"]["adaptiveFormats"][0];
+        assert_eq!(extract_loudness_db(Some(fmt), &root_fmt), Some(3.5));
+
+        let root_cfg = json!({
+            "playerConfig": { "audioConfig": { "loudnessDb": -2.4 } }
+        });
+        assert_eq!(extract_loudness_db(None, &root_cfg), Some(-2.4));
+    }
 
     #[test]
     fn extracts_alr_fn_sts_and_parses_signature_cipher() {

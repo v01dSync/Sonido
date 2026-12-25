@@ -33,6 +33,8 @@ struct CacheEntry {
     aliases: Vec<String>,
     #[serde(default)]
     pinned: bool,
+    #[serde(default)]
+    loudness_db: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -97,6 +99,7 @@ struct DownloadState {
     pinned: AtomicBool,
     track: Mutex<Option<TrackInfo>>,
     aliases: Mutex<Vec<String>>,
+    loudness_db: Mutex<Option<f32>>,
     error: Mutex<Option<String>>,
     notify: Condvar,
     wait_lock: Mutex<()>,
@@ -554,6 +557,11 @@ impl AudioCacheManager {
         path
     }
 
+    pub fn get_cached_loudness(&self, key: &str) -> Option<f32> {
+        let guard = self.manifest.lock().ok()?;
+        guard.entries.get(key)?.loudness_db
+    }
+
     pub fn is_track_downloaded(&self, track: &TrackInfo) -> bool {
         let Ok(guard) = self.manifest.lock() else {
             return false;
@@ -789,6 +797,7 @@ impl AudioCacheManager {
         track: Option<TrackInfo>,
         aliases: Vec<String>,
         pinned: bool,
+        loudness_db: Option<f32>,
     ) {
         if let Ok(mut guard) = self.manifest.lock() {
             let mut merged_aliases = guard
@@ -802,6 +811,8 @@ impl AudioCacheManager {
             }
             let keep_pinned = pinned
                 || guard.entries.get(key).map(|e| e.pinned).unwrap_or(false);
+            let keep_loudness = loudness_db
+                .or_else(|| guard.entries.get(key).and_then(|e| e.loudness_db));
             let saved_track = track.map(|mut t| {
                 t.cached = true;
                 t
@@ -817,6 +828,7 @@ impl AudioCacheManager {
                     track: saved_track,
                     aliases: merged_aliases,
                     pinned: keep_pinned,
+                    loudness_db: keep_loudness,
                 },
             );
 
@@ -827,7 +839,15 @@ impl AudioCacheManager {
 
     #[cfg(test)]
     fn register_completed(&self, key: &str, file_name: &str, size_bytes: u64) {
-        self.register_completed_with_meta(key, file_name, size_bytes, None, Vec::new(), false);
+        self.register_completed_with_meta(
+            key,
+            file_name,
+            size_bytes,
+            None,
+            Vec::new(),
+            false,
+            None,
+        );
     }
 
     /// Records a qualified listen (>= 30s or >= 35% on short tracks).
@@ -920,7 +940,16 @@ impl AudioCacheManager {
         let track = dl.track.lock().ok().and_then(|g| g.clone());
         let aliases = dl.aliases.lock().ok().map(|g| g.clone()).unwrap_or_default();
         let pinned = dl.pinned.load(Ordering::Acquire);
-        self.register_completed_with_meta(key, &final_name, size_bytes, track, aliases, pinned);
+        let loudness_db = dl.loudness_db.lock().ok().and_then(|g| *g);
+        self.register_completed_with_meta(
+            key,
+            &final_name,
+            size_bytes,
+            track,
+            aliases,
+            pinned,
+            loudness_db,
+        );
         true
     }
 
@@ -1075,6 +1104,7 @@ impl AudioCacheManager {
                     track,
                     initial_aliases,
                     force_save,
+                    resolved.loudness_db,
                 );
                 return Ok(StreamPlayTarget::CachedFile(final_path));
             }
@@ -1092,6 +1122,7 @@ impl AudioCacheManager {
             pinned: AtomicBool::new(force_save),
             track: Mutex::new(track),
             aliases: Mutex::new(initial_aliases),
+            loudness_db: Mutex::new(resolved.loudness_db),
             error: Mutex::new(None),
             notify: Condvar::new(),
             wait_lock: Mutex::new(()),
@@ -1355,6 +1386,7 @@ mod tests {
             pinned: AtomicBool::new(false),
             track: Mutex::new(Some(tr.clone())),
             aliases: Mutex::new(build_track_aliases(&tr, "vid1")),
+            loudness_db: Mutex::new(None),
             error: Mutex::new(None),
             notify: Condvar::new(),
             wait_lock: Mutex::new(()),

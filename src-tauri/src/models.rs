@@ -153,3 +153,49 @@ pub struct LyricsTrack {
     pub source: String,
     pub lines: Vec<LyricLine>,
 }
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_crossfade_secs() -> f32 {
+    4.0
+}
+
+fn default_loudness_target_db() -> f32 {
+    -14.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaybackConfig {
+    #[serde(default = "default_true")]
+    pub gapless_enabled: bool,
+    #[serde(default)]
+    pub crossfade_enabled: bool,
+    #[serde(default = "default_crossfade_secs")]
+    pub crossfade_secs: f32,
+    #[serde(default)]
+    pub loudness_norm_enabled: bool,
+    #[serde(default = "default_loudness_target_db")]
+    pub loudness_target_db: f32,
+}
+
+impl Default for PlaybackConfig {
+    fn default() -> Self {
+        Self {
+            gapless_enabled: true,
+            crossfade_enabled: false,
+            crossfade_secs: default_crossfade_secs(),
+            loudness_norm_enabled: false,
+            loudness_target_db: default_loudness_target_db(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackTransitionEvent {
+    pub track: TrackInfo,
+    pub snapshot: PlaybackSnapshot,
+}

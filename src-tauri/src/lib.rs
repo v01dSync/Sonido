@@ -13,13 +13,13 @@ use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, Manager, State, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 use audio::dsp::{parse_autoeq_text, EqConfig, EqStateResponse};
-use audio::engine::AudioEngine;
+use audio::engine::{register_transition_emitter, AudioEngine};
 use discord_rpc::{DiscordRpcConfig, DiscordRpcManager, DiscordRpcStatus};
 use media_controls::SystemMediaManager;
-use metadata::{read_track_metadata, scan_audio_folder};
+use metadata::{read_track_loudness_db, read_track_metadata, scan_audio_folder};
 use models::{
-    AudioDeviceInfo, AudioFrame, DownloadedTrackItem, LyricsTrack, PlaybackSnapshot, ResolverStatus,
-    SyncedLibraryPayload, TrackInfo,
+    AudioDeviceInfo, AudioFrame, DownloadedTrackItem, LyricsTrack, PlaybackConfig,
+    PlaybackSnapshot, ResolverStatus, SyncedLibraryPayload, TrackInfo,
 };
 use sources::accounts::{
     extract_sapisid, fetch_spotify_oembed_thumb, format_cookies_to_header,
@@ -55,6 +55,8 @@ pub struct AppState {
     pub glow_config: Arc<Mutex<GlowConfig>>,
     pub lyrics_config: Arc<Mutex<LyricsConfig>>,
     pub eq_config_path: PathBuf,
+    pub playback_config: Arc<Mutex<PlaybackConfig>>,
+    pub playback_config_path: PathBuf,
     pub bg_dir: PathBuf,
     pub accounts: Arc<AccountsManager>,
 }
@@ -107,6 +109,30 @@ fn spawn_lyrics_refresh(app: AppHandle, state: &AppState, track: TrackInfo) {
         .map(|g| g.provider.clone())
         .unwrap_or_else(|_| String::from("auto"));
 
+    // Fast path: emit cached lyrics synchronously on track change so there is zero lag.
+    if provider == "auto" {
+        if let Some(cached) = lyrics_cache.load_cached(&track) {
+            if let Ok(mut guard) = current_lyrics.lock() {
+                *guard = Some(cached.clone());
+            }
+            let _ = app.emit("sonido://lyrics", &cached);
+            if !crate::sources::translit::lyrics_need_transliteration(&cached) {
+                return;
+            }
+        } else {
+            let empty = LyricsTrack {
+                track_id: track.id.clone(),
+                sync_mode: String::from("none"),
+                source: String::from("Loading"),
+                lines: Vec::new(),
+            };
+            if let Ok(mut guard) = current_lyrics.lock() {
+                *guard = Some(empty.clone());
+            }
+            let _ = app.emit("sonido://lyrics", &empty);
+        }
+    }
+
     tauri::async_runtime::spawn(async move {
         let resolved =
             resolve_lyrics_for_track(&http, &lyrics_cache, &track, false, Some(provider.as_str()))
@@ -125,6 +151,30 @@ fn spawn_lyrics_refresh(app: AppHandle, state: &AppState, track: TrackInfo) {
         }
         let _ = app.emit("sonido://lyrics", &resolved);
     });
+}
+
+#[tauri::command]
+async fn prefetch_lyrics(state: State<'_, AppState>, track: TrackInfo) -> Result<(), String> {
+    if track.is_demo || track.source == "demo" {
+        return Ok(());
+    }
+    let provider = state
+        .lyrics_config
+        .lock()
+        .map(|g| g.provider.clone())
+        .unwrap_or_else(|_| String::from("auto"));
+    if provider == "auto" && state.lyrics_cache.load_cached(&track).is_some() {
+        return Ok(());
+    }
+    let _ = resolve_lyrics_for_track(
+        &state.http,
+        &state.lyrics_cache,
+        &track,
+        false,
+        Some(provider.as_str()),
+    )
+    .await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -287,6 +337,37 @@ fn persist_eq_config(path: &PathBuf, config: &EqConfig) {
     if let Ok(json) = serde_json::to_string_pretty(config) {
         let _ = std::fs::write(path, json);
     }
+}
+
+fn persist_playback_config(path: &PathBuf, config: &PlaybackConfig) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(config) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+#[tauri::command]
+fn get_playback_config(state: State<'_, AppState>) -> PlaybackConfig {
+    state
+        .playback_config
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| state.engine.get_playback_config())
+}
+
+#[tauri::command]
+fn set_playback_config(state: State<'_, AppState>, config: PlaybackConfig) -> PlaybackConfig {
+    let norm = state.engine.set_playback_config(config);
+    if !norm.gapless_enabled && !norm.crossfade_enabled {
+        state.engine.clear_queued_next();
+    }
+    if let Ok(mut guard) = state.playback_config.lock() {
+        *guard = norm.clone();
+    }
+    persist_playback_config(&state.playback_config_path, &norm);
+    norm
 }
 
 #[tauri::command]
@@ -954,11 +1035,12 @@ async fn play_track(
     if track.source == "local" {
         let pb = PathBuf::from(&track.path);
         let fresh_meta = read_track_metadata(&pb)?;
+        let loudness_db = read_track_loudness_db(&pb);
         spawn_palette_refresh(app.clone(), &state, fresh_meta.clone());
         spawn_lyrics_refresh(app, &state, fresh_meta.clone());
         state.media.update_metadata(&fresh_meta);
         state.discord.update_metadata(&fresh_meta);
-        let snap = state.engine.load_and_play_file(pb, fresh_meta)?;
+        let snap = state.engine.load_and_play_file(pb, fresh_meta, loudness_db)?;
         state.media.update_playback(snap.is_playing, snap.position_ms);
         state.discord.update_playback(snap.is_playing, snap.position_ms);
         return Ok(snap);
@@ -966,7 +1048,7 @@ async fn play_track(
 
     // Offline-first check: match any completed local Download by video_id, Spotify alias, or title+artist
     // BEFORE attempting any network lookup so downloaded YTM and Spotify tracks play 100% offline.
-    if let Some((_dl_key, cached_path, saved_meta)) = state.cache.find_downloaded_track(&track) {
+    if let Some((dl_key, cached_path, saved_meta)) = state.cache.find_downloaded_track(&track) {
         track.cached = true;
         if track.cover_url.is_none() {
             track.cover_url = saved_meta.and_then(|m| m.cover_url);
@@ -975,11 +1057,15 @@ async fn play_track(
             .cover_url
             .as_deref()
             .map(crate::sources::search::upgrade_artwork_url);
+        let loudness_db = state
+            .cache
+            .get_cached_loudness(&dl_key)
+            .or_else(|| read_track_loudness_db(&cached_path));
         spawn_palette_refresh(app.clone(), &state, track.clone());
         spawn_lyrics_refresh(app, &state, track.clone());
         state.media.update_metadata(&track);
         state.discord.update_metadata(&track);
-        let snap = state.engine.load_and_play_file(cached_path, track)?;
+        let snap = state.engine.load_and_play_file(cached_path, track, loudness_db)?;
         state.media.update_playback(snap.is_playing, snap.position_ms);
         state.discord.update_playback(snap.is_playing, snap.position_ms);
         return Ok(snap);
@@ -1006,17 +1092,22 @@ async fn play_track(
 
     if let Some(cached_path) = state.cache.get_cached_path(&video_id) {
         track.cached = true;
+        let loudness_db = state
+            .cache
+            .get_cached_loudness(&video_id)
+            .or_else(|| read_track_loudness_db(&cached_path));
         spawn_palette_refresh(app.clone(), &state, track.clone());
         spawn_lyrics_refresh(app, &state, track.clone());
         state.media.update_metadata(&track);
         state.discord.update_metadata(&track);
-        let snap = state.engine.load_and_play_file(cached_path, track)?;
+        let snap = state.engine.load_and_play_file(cached_path, track, loudness_db)?;
         state.media.update_playback(snap.is_playing, snap.position_ms);
         state.discord.update_playback(snap.is_playing, snap.position_ms);
         return Ok(snap);
     }
 
     let resolved = resolve_audio_stream(&state.http, &track).await?;
+    let stream_loudness_db = resolved.loudness_db;
     match state
         .cache
         .start_or_attach_with_options(
@@ -1030,11 +1121,14 @@ async fn play_track(
     {
         StreamPlayTarget::CachedFile(path) => {
             track.cached = true;
+            let loudness_db = stream_loudness_db
+                .or_else(|| state.cache.get_cached_loudness(&resolved.video_id))
+                .or_else(|| read_track_loudness_db(&path));
             spawn_palette_refresh(app.clone(), &state, track.clone());
             spawn_lyrics_refresh(app, &state, track.clone());
             state.media.update_metadata(&track);
             state.discord.update_metadata(&track);
-            let snap = state.engine.load_and_play_file(path, track)?;
+            let snap = state.engine.load_and_play_file(path, track, loudness_db)?;
             state.media.update_playback(snap.is_playing, snap.position_ms);
             state.discord.update_playback(snap.is_playing, snap.position_ms);
             Ok(snap)
@@ -1053,6 +1147,7 @@ async fn play_track(
                 Some(final_path),
                 Some(seek_enabled),
                 resolved.bitrate_kbps,
+                stream_loudness_db,
                 track,
             )?;
             state.media.update_playback(snap.is_playing, snap.position_ms);
@@ -1060,6 +1155,111 @@ async fn play_track(
             Ok(snap)
         }
     }
+}
+
+#[tauri::command]
+async fn queue_next_track(
+    state: State<'_, AppState>,
+    mut track: TrackInfo,
+) -> Result<(), String> {
+    if track.is_demo || track.source == "demo" {
+        return Ok(());
+    }
+    let cfg = state.engine.get_playback_config();
+    if !cfg.gapless_enabled && !cfg.crossfade_enabled {
+        state.engine.clear_queued_next();
+        return Ok(());
+    }
+
+    if track.source == "local" {
+        let pb = PathBuf::from(&track.path);
+        let fresh_meta = read_track_metadata(&pb)?;
+        let loudness_db = read_track_loudness_db(&pb);
+        return state.engine.queue_next_file(pb, fresh_meta, loudness_db);
+    }
+
+    if let Some((dl_key, cached_path, saved_meta)) = state.cache.find_downloaded_track(&track) {
+        track.cached = true;
+        if track.cover_url.is_none() {
+            track.cover_url = saved_meta.and_then(|m| m.cover_url);
+        }
+        track.cover_url = track
+            .cover_url
+            .as_deref()
+            .map(crate::sources::search::upgrade_artwork_url);
+        let loudness_db = state
+            .cache
+            .get_cached_loudness(&dl_key)
+            .or_else(|| read_track_loudness_db(&cached_path));
+        return state.engine.queue_next_file(cached_path, track, loudness_db);
+    }
+
+    if track.source == "spotify"
+        && is_placeholder_or_collage_cover(track.cover_url.as_deref(), None)
+    {
+        if let Some(sp_id) = track.source_id.as_deref().filter(|s| !s.is_empty()) {
+            if let Some(real_cover) = fetch_spotify_oembed_thumb(&state.http, sp_id).await {
+                track.cover_url = Some(real_cover);
+            }
+        }
+    }
+    track.cover_url = track
+        .cover_url
+        .as_deref()
+        .map(crate::sources::search::upgrade_artwork_url);
+
+    let video_id = resolve_video_id(&state.http, &track).await?;
+    track.source_id = Some(video_id.clone());
+
+    if let Some(cached_path) = state.cache.get_cached_path(&video_id) {
+        track.cached = true;
+        let loudness_db = state
+            .cache
+            .get_cached_loudness(&video_id)
+            .or_else(|| read_track_loudness_db(&cached_path));
+        return state.engine.queue_next_file(cached_path, track, loudness_db);
+    }
+
+    let resolved = resolve_audio_stream(&state.http, &track).await?;
+    let stream_loudness_db = resolved.loudness_db;
+    match state
+        .cache
+        .start_or_attach_with_options(
+            &state.http,
+            &resolved.video_id,
+            &resolved,
+            Some(track.clone()),
+            false,
+        )
+        .await?
+    {
+        StreamPlayTarget::CachedFile(path) => {
+            track.cached = true;
+            let loudness_db = stream_loudness_db
+                .or_else(|| state.cache.get_cached_loudness(&resolved.video_id))
+                .or_else(|| read_track_loudness_db(&path));
+            state.engine.queue_next_file(path, track, loudness_db)
+        }
+        StreamPlayTarget::Progressive(prog_source) => {
+            track.cached = state.cache.is_track_downloaded(&track);
+            let final_path = prog_source.final_path();
+            let seek_enabled = prog_source.seek_enabled_handle();
+            state.engine.queue_next_stream(
+                Box::new(prog_source),
+                resolved.ext,
+                Some(final_path),
+                Some(seek_enabled),
+                resolved.bitrate_kbps,
+                stream_loudness_db,
+                track,
+            )
+        }
+    }
+}
+
+#[tauri::command]
+fn clear_queued_next(state: State<'_, AppState>) {
+    state.engine.clear_queued_next();
 }
 
 #[tauri::command]
@@ -1095,11 +1295,12 @@ fn play_file(
 ) -> Result<PlaybackSnapshot, String> {
     let pb = PathBuf::from(&path);
     let track = read_track_metadata(&pb)?;
+    let loudness_db = read_track_loudness_db(&pb);
     spawn_palette_refresh(app.clone(), &state, track.clone());
     spawn_lyrics_refresh(app, &state, track.clone());
     state.media.update_metadata(&track);
     state.discord.update_metadata(&track);
-    let snap = state.engine.load_and_play_file(pb, track)?;
+    let snap = state.engine.load_and_play_file(pb, track, loudness_db)?;
     state.media.update_playback(snap.is_playing, snap.position_ms);
     state.discord.update_playback(snap.is_playing, snap.position_ms);
     Ok(snap)
@@ -1348,6 +1549,7 @@ pub fn run() {
             let cache_dir = app_data.join("cache").join("audio");
             let lyrics_cache_dir = app_data.join("cache").join("lyrics");
             let eq_config_path = app_data.join("eq_config.json");
+            let playback_config_path = app_data.join("playback_config.json");
             let bg_dir = app_data.join("backgrounds");
             let discord_config_path = app_data.join("discord_rpc.json");
             let accounts = Arc::new(AccountsManager::new(app_data.join("accounts.dat")));
@@ -1358,6 +1560,30 @@ pub fn run() {
                     let _ = engine.set_eq_config(saved_eq);
                 }
             }
+
+            let initial_playback_cfg = std::fs::read_to_string(&playback_config_path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<PlaybackConfig>(&raw).ok())
+                .unwrap_or_default();
+            let initial_playback_cfg = engine.set_playback_config(initial_playback_cfg);
+
+            let transition_app = app.handle().clone();
+            register_transition_emitter(move |event| {
+                // Emit track-transition FIRST so the frontend updates currentTrack before
+                // spawn_lyrics_refresh emits cached lyrics synchronously (otherwise the
+                // frontend drops the new track's cached lyrics as stale).
+                let _ = transition_app.emit("sonido://track-transition", &event);
+                if let Some(st) = transition_app.try_state::<AppState>() {
+                    st.media.update_metadata(&event.track);
+                    st.discord.update_metadata(&event.track);
+                    st.media
+                        .update_playback(event.snapshot.is_playing, event.snapshot.position_ms);
+                    st.discord
+                        .update_playback(event.snapshot.is_playing, event.snapshot.position_ms);
+                    spawn_palette_refresh(transition_app.clone(), &st, event.track.clone());
+                    spawn_lyrics_refresh(transition_app.clone(), &st, event.track.clone());
+                }
+            });
 
             let cache = Arc::new(AudioCacheManager::new(cache_dir));
 
@@ -1386,6 +1612,8 @@ pub fn run() {
                 glow_config: Arc::new(Mutex::new(GlowConfig::default())),
                 lyrics_config: Arc::new(Mutex::new(LyricsConfig::default())),
                 eq_config_path,
+                playback_config: Arc::new(Mutex::new(initial_playback_cfg)),
+                playback_config_path,
                 bg_dir,
                 accounts,
             });
@@ -1486,6 +1714,7 @@ pub fn run() {
             get_current_palette,
             get_current_lyrics,
             fetch_lyrics,
+            prefetch_lyrics,
             get_glow_config,
             set_glow_config,
             get_custom_background,
@@ -1499,6 +1728,10 @@ pub fn run() {
             get_eq_state,
             set_eq_config,
             select_eq_preset,
+            get_playback_config,
+            set_playback_config,
+            queue_next_track,
+            clear_queued_next,
             import_autoeq_file,
             import_autoeq_text,
             scan_files,

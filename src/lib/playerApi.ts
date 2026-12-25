@@ -14,6 +14,7 @@ import type {
   LyricsConfig,
   LyricsTrack,
   MonitorInfo,
+  PlaybackConfig,
   PlaybackSnapshot,
   ResolverStatus,
   SearchSourceMode,
@@ -132,6 +133,22 @@ export function playTrack(track: TrackInfo): Promise<PlaybackSnapshot> {
   return invoke<PlaybackSnapshot>("play_track", { track });
 }
 
+export function queueNextTrack(track: TrackInfo): Promise<void> {
+  return invoke<void>("queue_next_track", { track });
+}
+
+export function clearQueuedNext(): Promise<void> {
+  return invoke<void>("clear_queued_next");
+}
+
+export function getPlaybackConfig(): Promise<PlaybackConfig> {
+  return invoke<PlaybackConfig>("get_playback_config");
+}
+
+export function setPlaybackConfig(config: PlaybackConfig): Promise<PlaybackConfig> {
+  return invoke<PlaybackConfig>("set_playback_config", { config });
+}
+
 export function prefetchTrack(track: TrackInfo): Promise<void> {
   return invoke<void>("prefetch_track", { track });
 }
@@ -232,6 +249,10 @@ export function getCurrentLyrics(): Promise<LyricsTrack | null> {
 
 export function fetchLyrics(track: TrackInfo, provider?: string): Promise<LyricsTrack> {
   return invoke<LyricsTrack>("fetch_lyrics", { track, provider: provider ?? null });
+}
+
+export function prefetchLyrics(track: TrackInfo): Promise<void> {
+  return invoke<void>("prefetch_lyrics", { track });
 }
 
 export function getLyricsConfig(): Promise<LyricsConfig> {

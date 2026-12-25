@@ -1,8 +1,8 @@
-use std::f32::consts::PI;
+use std::f32::consts::{FRAC_PI_2, PI};
 use std::fs::File;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -29,10 +29,75 @@ use crate::audio::dsp::{
     build_eq_state_response, EqConfig, EqProcessor, EqRuntimeParams, EqStateResponse,
 };
 use crate::audio::fft::FftAnalyzer;
-use crate::models::{AudioDeviceInfo, AudioFrame, PlaybackSnapshot, TrackInfo};
+use crate::models::{
+    AudioDeviceInfo, AudioFrame, PlaybackConfig, PlaybackSnapshot, TrackInfo, TrackTransitionEvent,
+};
 
 const RING_SECONDS: usize = 6;
 const FFT_RING_SAMPLES: usize = 16384;
+const LOUDNESS_REF_DB: f32 = -14.0;
+const MIN_CROSSFADE_TRACK_MS: u64 = 10_000;
+
+type TransitionEmitter = Arc<dyn Fn(TrackTransitionEvent) + Send + Sync>;
+static TRANSITION_EMITTER: OnceLock<TransitionEmitter> = OnceLock::new();
+
+pub fn register_transition_emitter<F>(emitter: F)
+where
+    F: Fn(TrackTransitionEvent) + Send + Sync + 'static,
+{
+    let _ = TRANSITION_EMITTER.set(Arc::new(emitter));
+}
+
+fn emit_track_transition(event: TrackTransitionEvent) {
+    if let Some(cb) = TRANSITION_EMITTER.get() {
+        cb(event);
+    }
+}
+
+pub fn normalize_playback_config(mut cfg: PlaybackConfig) -> PlaybackConfig {
+    if !cfg.crossfade_secs.is_finite() {
+        cfg.crossfade_secs = 4.0;
+    }
+    cfg.crossfade_secs = cfg.crossfade_secs.clamp(1.0, 12.0);
+    if !cfg.loudness_target_db.is_finite() {
+        cfg.loudness_target_db = LOUDNESS_REF_DB;
+    }
+    cfg.loudness_target_db = cfg.loudness_target_db.clamp(-20.0, -6.0);
+    cfg
+}
+
+pub fn compute_loudness_gain(loudness_db: Option<f32>, enabled: bool, target_db: f32) -> f32 {
+    if !enabled {
+        return 1.0;
+    }
+    let Some(ldb) = loudness_db.filter(|v| v.is_finite()) else {
+        return 1.0;
+    };
+    let target_offset = target_db - LOUDNESS_REF_DB;
+    let delta_db = (target_offset - ldb).clamp(-18.0, 6.0);
+    10.0_f32.powf(delta_db / 20.0)
+}
+
+pub fn equal_power_gains(progress: f32) -> (f32, f32) {
+    let t = progress.clamp(0.0, 1.0);
+    // Raised-cosine S-curve warp gives zero slope at both ends (eliminating abrupt
+    // fade-in/fade-out corners) while preserving exact equal-power energy (cos^2 + sin^2 == 1).
+    let s = 0.5 - 0.5 * (t * PI).cos();
+    let angle = s * FRAC_PI_2;
+    (angle.cos(), angle.sin())
+}
+
+#[inline]
+fn soft_limit(x: f32) -> f32 {
+    const THRESH: f32 = 0.92;
+    let ax = x.abs();
+    if ax <= THRESH {
+        x
+    } else {
+        let excess = (ax - THRESH) / (1.0 - THRESH);
+        (THRESH + (1.0 - THRESH) * excess.tanh()).copysign(x)
+    }
+}
 
 #[cfg(target_os = "windows")]
 mod win_rt {
@@ -146,6 +211,7 @@ mod win_rt {
 enum EngineCommand {
     LoadFile {
         path: PathBuf,
+        loudness_db: Option<f32>,
         track: TrackInfo,
         autoplay: bool,
         ack: mpsc::SyncSender<Result<(), String>>,
@@ -156,10 +222,28 @@ enum EngineCommand {
         fallback_path: Option<PathBuf>,
         seek_enabled: Option<Arc<AtomicBool>>,
         bitrate_kbps: Option<u32>,
+        loudness_db: Option<f32>,
         track: TrackInfo,
         autoplay: bool,
         ack: mpsc::SyncSender<Result<(), String>>,
     },
+    QueueNextFile {
+        path: PathBuf,
+        loudness_db: Option<f32>,
+        track: TrackInfo,
+        ack: mpsc::SyncSender<Result<(), String>>,
+    },
+    QueueNextStream {
+        source: Box<dyn MediaSource>,
+        ext: String,
+        fallback_path: Option<PathBuf>,
+        seek_enabled: Option<Arc<AtomicBool>>,
+        bitrate_kbps: Option<u32>,
+        loudness_db: Option<f32>,
+        track: TrackInfo,
+        ack: mpsc::SyncSender<Result<(), String>>,
+    },
+    ClearQueuedNext,
     LoadDemo {
         track: TrackInfo,
         autoplay: bool,
@@ -193,6 +277,7 @@ pub struct SharedAudioState {
     pub active_device_name: Mutex<String>,
     pub preferred_device_name: Mutex<Option<String>>,
     pub eq_config: Mutex<EqConfig>,
+    pub playback_config: Mutex<PlaybackConfig>,
 }
 
 impl SharedAudioState {
@@ -295,6 +380,7 @@ impl AudioEngine {
             active_device_name: Mutex::new(device_name),
             preferred_device_name: Mutex::new(None),
             eq_config: Mutex::new(EqConfig::default()),
+            playback_config: Mutex::new(PlaybackConfig::default()),
         });
 
         let swap_rb = HeapRb::<HeapCons<f32>>::new(8);
@@ -503,11 +589,17 @@ impl AudioEngine {
         self.shared.ui_focused.store(focused, Ordering::Relaxed);
     }
 
-    pub fn load_and_play_file(&self, path: PathBuf, track: TrackInfo) -> Result<PlaybackSnapshot, String> {
+    pub fn load_and_play_file(
+        &self,
+        path: PathBuf,
+        track: TrackInfo,
+        loudness_db: Option<f32>,
+    ) -> Result<PlaybackSnapshot, String> {
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
         self.cmd_tx
             .send(EngineCommand::LoadFile {
                 path,
+                loudness_db,
                 track,
                 autoplay: true,
                 ack: ack_tx,
@@ -526,6 +618,7 @@ impl AudioEngine {
         fallback_path: Option<PathBuf>,
         seek_enabled: Option<Arc<AtomicBool>>,
         bitrate_kbps: Option<u32>,
+        loudness_db: Option<f32>,
         track: TrackInfo,
     ) -> Result<PlaybackSnapshot, String> {
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
@@ -536,6 +629,7 @@ impl AudioEngine {
                 fallback_path,
                 seek_enabled,
                 bitrate_kbps,
+                loudness_db,
                 track,
                 autoplay: true,
                 ack: ack_tx,
@@ -545,6 +639,74 @@ impl AudioEngine {
             .recv()
             .map_err(|e| format!("Audio decoder dropped ACK: {e}"))??;
         Ok(self.shared.snapshot())
+    }
+
+    pub fn queue_next_file(
+        &self,
+        path: PathBuf,
+        track: TrackInfo,
+        loudness_db: Option<f32>,
+    ) -> Result<(), String> {
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        self.cmd_tx
+            .send(EngineCommand::QueueNextFile {
+                path,
+                loudness_db,
+                track,
+                ack: ack_tx,
+            })
+            .map_err(|e| format!("Audio engine channel closed: {e}"))?;
+        ack_rx
+            .recv()
+            .map_err(|e| format!("Audio decoder dropped ACK: {e}"))?
+    }
+
+    pub fn queue_next_stream(
+        &self,
+        source: Box<dyn MediaSource>,
+        ext: String,
+        fallback_path: Option<PathBuf>,
+        seek_enabled: Option<Arc<AtomicBool>>,
+        bitrate_kbps: Option<u32>,
+        loudness_db: Option<f32>,
+        track: TrackInfo,
+    ) -> Result<(), String> {
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        self.cmd_tx
+            .send(EngineCommand::QueueNextStream {
+                source,
+                ext,
+                fallback_path,
+                seek_enabled,
+                bitrate_kbps,
+                loudness_db,
+                track,
+                ack: ack_tx,
+            })
+            .map_err(|e| format!("Audio engine channel closed: {e}"))?;
+        ack_rx
+            .recv()
+            .map_err(|e| format!("Audio decoder dropped ACK: {e}"))?
+    }
+
+    pub fn clear_queued_next(&self) {
+        let _ = self.cmd_tx.send(EngineCommand::ClearQueuedNext);
+    }
+
+    pub fn get_playback_config(&self) -> PlaybackConfig {
+        self.shared
+            .playback_config
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_playback_config(&self, config: PlaybackConfig) -> PlaybackConfig {
+        let norm = normalize_playback_config(config);
+        if let Ok(mut guard) = self.shared.playback_config.lock() {
+            *guard = norm.clone();
+        }
+        norm
     }
 
     pub fn play_demo(&self, track: TrackInfo) -> Result<PlaybackSnapshot, String> {
@@ -824,9 +986,180 @@ struct FileSourceState {
     is_lossless: bool,
     src_sample_rate: u32,
     bits_per_sample: Option<u32>,
+    loudness_db: Option<f32>,
     resampler: StereoResampler,
     pending_stereo: Vec<f32>,
     pending_offset: usize,
+    hit_eof: bool,
+    aborted: bool,
+}
+
+struct QueuedSource {
+    fs: Box<FileSourceState>,
+    track: TrackInfo,
+    quality: String,
+    loudness_db: Option<f32>,
+}
+
+fn effective_crossfade_ms(active_duration_ms: u64, cfg: &PlaybackConfig) -> u64 {
+    if !cfg.crossfade_enabled || active_duration_ms < MIN_CROSSFADE_TRACK_MS {
+        return 0;
+    }
+    let requested_ms = (cfg.crossfade_secs.clamp(1.0, 12.0) * 1000.0) as f32;
+    let capped_ms = requested_ms.min(active_duration_ms as f32 / 4.0);
+    capped_ms.max(0.0) as u64
+}
+
+fn compute_file_bitrate_kbps(path: &PathBuf, is_lossless: bool, duration_ms: u64) -> Option<u32> {
+    if is_lossless || duration_ms <= 1000 {
+        return None;
+    }
+    std::fs::metadata(path).ok().and_then(|m| {
+        let kbps = (m.len().saturating_mul(8)) / duration_ms;
+        u32::try_from(kbps).ok().filter(|&k| k > 0 && k < 2000)
+    })
+}
+
+fn mix_crossfade_stereo(
+    active_samples: &[f32],
+    next_samples: &[f32],
+    active_gain: &mut f32,
+    target_out_gain: f32,
+    in_gain: f32,
+    smooth_coeff: f32,
+    crossfade_pos_frames: &mut u64,
+    crossfade_total_frames: u64,
+    out: &mut Vec<f32>,
+) {
+    out.clear();
+    let active_frames = active_samples.len() / 2;
+    let next_frames = next_samples.len() / 2;
+    let total_chunk_frames = active_frames.max(next_frames);
+    let denom = crossfade_total_frames.max(1) as f32;
+    out.reserve(total_chunk_frames * 2);
+
+    for i in 0..total_chunk_frames {
+        let t = (*crossfade_pos_frames as f32 / denom).clamp(0.0, 1.0);
+        let (eq_out, eq_in) = equal_power_gains(t);
+        *active_gain += (target_out_gain - *active_gain) * smooth_coeff;
+        let out_g = *active_gain;
+        let (al, ar) = if i < active_frames {
+            (active_samples[i * 2], active_samples[i * 2 + 1])
+        } else {
+            (0.0, 0.0)
+        };
+        let (nl, nr) = if i < next_frames {
+            (next_samples[i * 2], next_samples[i * 2 + 1])
+        } else {
+            (0.0, 0.0)
+        };
+        let l = soft_limit(al * eq_out * out_g + nl * eq_in * in_gain);
+        let r = soft_limit(ar * eq_out * out_g + nr * eq_in * in_gain);
+        out.push(l);
+        out.push(r);
+        *crossfade_pos_frames = crossfade_pos_frames.saturating_add(1);
+    }
+}
+
+impl FileSourceState {
+    fn pull_stereo_frames(
+        &mut self,
+        max_frames: usize,
+        out: &mut Vec<f32>,
+        sample_buf: &mut Option<SampleBuffer<f32>>,
+        scratch: &mut Vec<f32>,
+    ) -> (usize, Option<String>) {
+        out.clear();
+        let target_samples = max_frames * 2;
+        if target_samples == 0 {
+            return (0, None);
+        }
+
+        let mut error_msg: Option<String> = None;
+        while out.len() < target_samples {
+            if self.pending_offset < self.pending_stereo.len() {
+                let avail = self.pending_stereo.len() - self.pending_offset;
+                let need = target_samples - out.len();
+                let take = avail.min(need);
+                out.extend_from_slice(&self.pending_stereo[self.pending_offset..self.pending_offset + take]);
+                self.pending_offset += take;
+                if self.pending_offset >= self.pending_stereo.len() {
+                    self.pending_stereo.clear();
+                    self.pending_offset = 0;
+                }
+                continue;
+            }
+
+            if self.hit_eof || self.aborted {
+                break;
+            }
+
+            match self.format.next_packet() {
+                Ok(packet) => {
+                    if packet.track_id() != self.track_id {
+                        continue;
+                    }
+                    match self.decoder.decode(&packet) {
+                        Ok(decoded) => {
+                            let spec = *decoded.spec();
+                            let frames = decoded.frames();
+                            if frames == 0 {
+                                continue;
+                            }
+                            let buf = sample_buf.get_or_insert_with(|| {
+                                SampleBuffer::<f32>::new(decoded.capacity() as u64, spec)
+                            });
+                            if buf.capacity() < frames {
+                                *buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+                            }
+                            buf.copy_interleaved_ref(decoded);
+                            self.resampler.process_interleaved_to_stereo(
+                                buf.samples(),
+                                self.src_channels,
+                                scratch,
+                            );
+                            if !scratch.is_empty() {
+                                self.pending_stereo.clear();
+                                self.pending_stereo.extend_from_slice(scratch);
+                                self.pending_offset = 0;
+                            }
+                        }
+                        Err(SymphoniaError::DecodeError(_)) => continue,
+                        Err(_) => {
+                            self.hit_eof = true;
+                            break;
+                        }
+                    }
+                }
+                Err(SymphoniaError::ResetRequired) => {
+                    self.decoder.reset();
+                }
+                Err(SymphoniaError::IoError(err))
+                    if err.kind() == std::io::ErrorKind::Interrupted =>
+                {
+                    self.aborted = true;
+                    break;
+                }
+                Err(SymphoniaError::IoError(err))
+                    if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+                {
+                    self.hit_eof = true;
+                    break;
+                }
+                Err(SymphoniaError::IoError(err)) => {
+                    error_msg = Some(format!("Audio stream interrupted: {err}"));
+                    self.hit_eof = true;
+                    break;
+                }
+                Err(_) => {
+                    self.hit_eof = true;
+                    break;
+                }
+            }
+        }
+
+        (out.len() / 2, error_msg)
+    }
 }
 
 fn format_quality_label(
@@ -1053,9 +1386,12 @@ fn open_media_source(
         is_lossless,
         src_sample_rate,
         bits_per_sample: codec_params.bits_per_sample,
+        loudness_db: None,
         resampler: StereoResampler::new(src_sample_rate, out_sample_rate),
         pending_stereo: Vec::new(),
         pending_offset: 0,
+        hit_eof: false,
+        aborted: false,
     };
 
     Ok((state, duration_ms))
@@ -1071,6 +1407,50 @@ fn fresh_ring_buffer(
     prod
 }
 
+fn promote_queued_source(
+    shared: &Arc<SharedAudioState>,
+    next: QueuedSource,
+    active_gain: &mut f32,
+    active_frames_decoded: &mut u64,
+    active_seek_base_ms: &mut u64,
+    active_duration_ms: &mut u64,
+    active_loudness_db: &mut Option<f32>,
+    source: &mut ActiveSource,
+    next_frames_already_decoded: u64,
+) {
+    let cfg = shared
+        .playback_config
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let track = next.track.clone();
+    *active_loudness_db = next.loudness_db;
+    *active_duration_ms = next.track.duration_ms;
+    *active_seek_base_ms = 0;
+    *active_frames_decoded = next_frames_already_decoded;
+    *active_gain = compute_loudness_gain(
+        next.loudness_db,
+        cfg.loudness_norm_enabled,
+        cfg.loudness_target_db,
+    );
+
+    shared.duration_ms.store(next.track.duration_ms, Ordering::Relaxed);
+    shared.frames_played.store(0, Ordering::Relaxed);
+    shared.seek_base_ms.store(0, Ordering::Relaxed);
+    shared.decoder_finished.store(false, Ordering::Relaxed);
+    if let Ok(mut guard) = shared.audio_quality.lock() {
+        *guard = Some(next.quality);
+    }
+    shared.set_current_track_meta(Some(next.track));
+    if let Ok(mut guard) = shared.playback_error.lock() {
+        *guard = None;
+    }
+    *source = ActiveSource::File(next.fs);
+    shared.has_source.store(true, Ordering::Relaxed);
+    let snapshot = shared.snapshot();
+    emit_track_transition(TrackTransitionEvent { track, snapshot });
+}
+
 fn decoder_thread_loop(
     cmd_rx: mpsc::Receiver<EngineCommand>,
     shared: Arc<SharedAudioState>,
@@ -1079,10 +1459,27 @@ fn decoder_thread_loop(
 ) {
     win_rt::boost_decoder_thread();
     let mut source = ActiveSource::None;
+    let mut queued_next: Option<QueuedSource> = None;
     let mut current_sr = shared.sample_rate.load(Ordering::Relaxed).max(1);
     let mut rb_prod = fresh_ring_buffer(current_sr, &mut swap_prod);
-    let mut sample_buf: Option<SampleBuffer<f32>> = None;
+    let mut active_sample_buf: Option<SampleBuffer<f32>> = None;
+    let mut next_sample_buf: Option<SampleBuffer<f32>> = None;
     let mut resampled_scratch = Vec::<f32>::with_capacity(4096);
+    let mut next_resampled_scratch = Vec::<f32>::with_capacity(4096);
+    let mut active_chunk = Vec::<f32>::with_capacity(4096);
+    let mut next_chunk = Vec::<f32>::with_capacity(4096);
+    let mut mix_chunk = Vec::<f32>::with_capacity(4096);
+
+    let mut active_loudness_db: Option<f32> = None;
+    let mut active_gain: f32 = 1.0;
+    let mut active_frames_decoded: u64 = 0;
+    let mut active_seek_base_ms: u64 = 0;
+    let mut active_duration_ms: u64 = 0;
+
+    let mut crossfade_active = false;
+    let mut crossfade_pos_frames: u64 = 0;
+    let mut crossfade_total_frames: u64 = 0;
+    let mut next_frames_decoded: u64 = 0;
 
     loop {
         let out_sample_rate = shared.sample_rate.load(Ordering::Relaxed).max(1);
@@ -1093,7 +1490,11 @@ fn decoder_thread_loop(
             } else if let ActiveSource::Demo(ref mut demo) = source {
                 demo.device_sample_rate = out_sample_rate;
             }
+            if let Some(ref mut qn) = queued_next {
+                qn.fs.resampler.out_rate = out_sample_rate;
+            }
         }
+
         // Drain pending commands; block if nothing is playing/loaded
         let should_block = matches!(source, ActiveSource::None)
             || !shared.is_playing.load(Ordering::Relaxed)
@@ -1117,26 +1518,43 @@ fn decoder_thread_loop(
             match cmd {
                 EngineCommand::LoadFile {
                     path,
+                    loudness_db,
                     mut track,
                     autoplay,
                     ack,
                 } => {
                     match open_file_source(&path, out_sample_rate) {
-                        Ok((file_state, probed_dur)) => {
+                        Ok((mut file_state, probed_dur)) => {
+                            file_state.loudness_db = loudness_db;
                             if track.duration_ms == 0 && probed_dur > 0 {
                                 track.duration_ms = probed_dur;
                             }
-                            let computed_kbps = if !file_state.is_lossless && track.duration_ms > 1000 {
-                                std::fs::metadata(&path)
-                                    .ok()
-                                    .and_then(|m| {
-                                        let kbps = (m.len().saturating_mul(8)) / track.duration_ms;
-                                        u32::try_from(kbps).ok().filter(|&k| k > 0 && k < 2000)
-                                    })
-                            } else {
-                                None
-                            };
+                            let computed_kbps = compute_file_bitrate_kbps(
+                                &path,
+                                file_state.is_lossless,
+                                track.duration_ms,
+                            );
                             let quality = file_state.honest_quality_label(&track.source, computed_kbps);
+                            let cfg = shared
+                                .playback_config
+                                .lock()
+                                .map(|g| g.clone())
+                                .unwrap_or_default();
+                            active_loudness_db = loudness_db;
+                            active_gain = compute_loudness_gain(
+                                loudness_db,
+                                cfg.loudness_norm_enabled,
+                                cfg.loudness_target_db,
+                            );
+                            active_frames_decoded = 0;
+                            active_seek_base_ms = 0;
+                            active_duration_ms = track.duration_ms;
+                            queued_next = None;
+                            crossfade_active = false;
+                            crossfade_pos_frames = 0;
+                            crossfade_total_frames = 0;
+                            next_frames_decoded = 0;
+
                             shared.duration_ms.store(track.duration_ms, Ordering::Relaxed);
                             shared.frames_played.store(0, Ordering::Relaxed);
                             shared.seek_base_ms.store(0, Ordering::Relaxed);
@@ -1149,7 +1567,8 @@ fn decoder_thread_loop(
                                 *guard = None;
                             }
                             rb_prod = fresh_ring_buffer(out_sample_rate, &mut swap_prod);
-                            sample_buf = None;
+                            active_sample_buf = None;
+                            next_sample_buf = None;
                             source = ActiveSource::File(Box::new(file_state));
                             shared.has_source.store(true, Ordering::Relaxed);
                             shared.is_playing.store(autoplay, Ordering::Relaxed);
@@ -1167,6 +1586,7 @@ fn decoder_thread_loop(
                     fallback_path,
                     seek_enabled,
                     bitrate_kbps,
+                    loudness_db,
                     mut track,
                     autoplay,
                     ack,
@@ -1178,11 +1598,32 @@ fn decoder_thread_loop(
                         seek_enabled.as_ref(),
                         out_sample_rate,
                     ) {
-                        Ok((file_state, probed_dur)) => {
+                        Ok((mut file_state, probed_dur)) => {
+                            file_state.loudness_db = loudness_db;
                             if track.duration_ms == 0 && probed_dur > 0 {
                                 track.duration_ms = probed_dur;
                             }
                             let quality = file_state.honest_quality_label(&track.source, bitrate_kbps);
+                            let cfg = shared
+                                .playback_config
+                                .lock()
+                                .map(|g| g.clone())
+                                .unwrap_or_default();
+                            active_loudness_db = loudness_db;
+                            active_gain = compute_loudness_gain(
+                                loudness_db,
+                                cfg.loudness_norm_enabled,
+                                cfg.loudness_target_db,
+                            );
+                            active_frames_decoded = 0;
+                            active_seek_base_ms = 0;
+                            active_duration_ms = track.duration_ms;
+                            queued_next = None;
+                            crossfade_active = false;
+                            crossfade_pos_frames = 0;
+                            crossfade_total_frames = 0;
+                            next_frames_decoded = 0;
+
                             shared.duration_ms.store(track.duration_ms, Ordering::Relaxed);
                             shared.frames_played.store(0, Ordering::Relaxed);
                             shared.seek_base_ms.store(0, Ordering::Relaxed);
@@ -1195,7 +1636,8 @@ fn decoder_thread_loop(
                                 *guard = None;
                             }
                             rb_prod = fresh_ring_buffer(out_sample_rate, &mut swap_prod);
-                            sample_buf = None;
+                            active_sample_buf = None;
+                            next_sample_buf = None;
                             source = ActiveSource::File(Box::new(file_state));
                             shared.has_source.store(true, Ordering::Relaxed);
                             shared.is_playing.store(autoplay, Ordering::Relaxed);
@@ -1207,12 +1649,107 @@ fn decoder_thread_loop(
                     }
                     continue;
                 }
+                EngineCommand::QueueNextFile {
+                    path,
+                    loudness_db,
+                    mut track,
+                    ack,
+                } => {
+                    match open_file_source(&path, out_sample_rate) {
+                        Ok((mut file_state, probed_dur)) => {
+                            file_state.loudness_db = loudness_db;
+                            if track.duration_ms == 0 && probed_dur > 0 {
+                                track.duration_ms = probed_dur;
+                            }
+                            let computed_kbps = compute_file_bitrate_kbps(
+                                &path,
+                                file_state.is_lossless,
+                                track.duration_ms,
+                            );
+                            let quality = file_state.honest_quality_label(&track.source, computed_kbps);
+                            next_sample_buf = None;
+                            next_frames_decoded = 0;
+                            if !crossfade_active {
+                                queued_next = Some(QueuedSource {
+                                    fs: Box::new(file_state),
+                                    track,
+                                    quality,
+                                    loudness_db,
+                                });
+                            }
+                            let _ = ack.send(Ok(()));
+                        }
+                        Err(err) => {
+                            let _ = ack.send(Err(err));
+                        }
+                    }
+                    continue;
+                }
+                EngineCommand::QueueNextStream {
+                    source: media_src,
+                    ext,
+                    fallback_path,
+                    seek_enabled,
+                    bitrate_kbps,
+                    loudness_db,
+                    mut track,
+                    ack,
+                } => {
+                    match open_media_source(
+                        media_src,
+                        fallback_path,
+                        Some(ext.as_str()),
+                        seek_enabled.as_ref(),
+                        out_sample_rate,
+                    ) {
+                        Ok((mut file_state, probed_dur)) => {
+                            file_state.loudness_db = loudness_db;
+                            if track.duration_ms == 0 && probed_dur > 0 {
+                                track.duration_ms = probed_dur;
+                            }
+                            let quality = file_state.honest_quality_label(&track.source, bitrate_kbps);
+                            next_sample_buf = None;
+                            next_frames_decoded = 0;
+                            if !crossfade_active {
+                                queued_next = Some(QueuedSource {
+                                    fs: Box::new(file_state),
+                                    track,
+                                    quality,
+                                    loudness_db,
+                                });
+                            }
+                            let _ = ack.send(Ok(()));
+                        }
+                        Err(err) => {
+                            let _ = ack.send(Err(err));
+                        }
+                    }
+                    continue;
+                }
+                EngineCommand::ClearQueuedNext => {
+                    if !crossfade_active {
+                        queued_next = None;
+                        next_sample_buf = None;
+                        next_frames_decoded = 0;
+                    }
+                    continue;
+                }
                 EngineCommand::LoadDemo { track, autoplay, ack } => {
                     let total_samples = (track.duration_ms.max(1000) * out_sample_rate as u64) / 1000;
                     let quality = format!(
                         "Synthesized Demo · {:.1} kHz",
                         out_sample_rate as f32 / 1000.0
                     );
+                    queued_next = None;
+                    crossfade_active = false;
+                    crossfade_pos_frames = 0;
+                    crossfade_total_frames = 0;
+                    next_frames_decoded = 0;
+                    active_loudness_db = None;
+                    active_gain = 1.0;
+                    active_frames_decoded = 0;
+                    active_seek_base_ms = 0;
+                    active_duration_ms = track.duration_ms;
                     shared.duration_ms.store(track.duration_ms, Ordering::Relaxed);
                     shared.frames_played.store(0, Ordering::Relaxed);
                     shared.seek_base_ms.store(0, Ordering::Relaxed);
@@ -1243,8 +1780,6 @@ fn decoder_thread_loop(
                     let mut final_ms = if dur > 0 { target_ms.min(dur) } else { target_ms };
                     match &mut source {
                         ActiveSource::File(ref mut fs) => {
-                            // Keep seeks strictly inside the decoded audio range so clicking the
-                            // far right of the seek bar or the final lyric line never jumps past EOF.
                             let max_ms = match (dur, fs.probed_duration_ms) {
                                 (d, p) if d > 500 && p > 500 => d.min(p).saturating_sub(250),
                                 (d, 0) if d > 500 => d.saturating_sub(250),
@@ -1262,9 +1797,9 @@ fn decoder_thread_loop(
                             if did_seek {
                                 fs.decoder.reset();
                             } else if let Some(ref local_path) = fs.path {
-                                // Only switch to the finalized disk cache file (never a partial .part)
                                 if local_path.is_file() {
                                     if let Ok((mut reopened, _)) = open_file_source(local_path, out_sample_rate) {
+                                        reopened.loudness_db = active_loudness_db;
                                         let retry_seek = SeekTo::Time {
                                             time: Time::new(secs, frac),
                                             track_id: Some(reopened.track_id),
@@ -1281,6 +1816,18 @@ fn decoder_thread_loop(
                                 fs.resampler.reset();
                                 fs.pending_stereo.clear();
                                 fs.pending_offset = 0;
+                                fs.hit_eof = false;
+                                fs.aborted = false;
+                                if crossfade_active {
+                                    queued_next = None;
+                                    next_sample_buf = None;
+                                    next_frames_decoded = 0;
+                                }
+                                crossfade_active = false;
+                                crossfade_pos_frames = 0;
+                                crossfade_total_frames = 0;
+                                active_frames_decoded = 0;
+                                active_seek_base_ms = final_ms;
                                 shared.frames_played.store(0, Ordering::Relaxed);
                                 shared.seek_base_ms.store(final_ms, Ordering::Relaxed);
                                 shared.decoder_finished.store(false, Ordering::Relaxed);
@@ -1304,6 +1851,16 @@ fn decoder_thread_loop(
                 }
                 EngineCommand::Stop => {
                     source = ActiveSource::None;
+                    queued_next = None;
+                    crossfade_active = false;
+                    crossfade_pos_frames = 0;
+                    crossfade_total_frames = 0;
+                    next_frames_decoded = 0;
+                    active_frames_decoded = 0;
+                    active_seek_base_ms = 0;
+                    active_duration_ms = 0;
+                    active_loudness_db = None;
+                    active_gain = 1.0;
                     shared.is_playing.store(false, Ordering::Relaxed);
                     shared.has_source.store(false, Ordering::Relaxed);
                     shared.frames_played.store(0, Ordering::Relaxed);
@@ -1323,10 +1880,23 @@ fn decoder_thread_loop(
         }
 
         // Keep the 6-second ring buffer generously topped up; only sleep when near full
-        if rb_prod.vacant_len() < 4096 {
+        let vacant_samples = rb_prod.vacant_len();
+        if vacant_samples < 4096 {
             thread::sleep(Duration::from_millis(6));
             continue;
         }
+
+        let cfg = shared
+            .playback_config
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let target_active_gain = compute_loudness_gain(
+            active_loudness_db,
+            cfg.loudness_norm_enabled,
+            cfg.loudness_target_db,
+        );
+        let smooth_coeff = 1.0 - (-1.0 / (out_sample_rate.max(1) as f32 * 0.05)).exp();
 
         match &mut source {
             ActiveSource::None => {
@@ -1344,7 +1914,6 @@ fn decoder_thread_loop(
                         break;
                     }
                     let t = demo.sample_idx as f32 / sr;
-                    // 112 BPM pulse + warm ambient minor9 pad progression
                     let beat_hz = 112.0 / 60.0;
                     let beat_phase = (t * beat_hz).fract();
                     let kick_env = (-beat_phase * 11.0).exp();
@@ -1353,7 +1922,7 @@ fn decoder_thread_loop(
                         * 0.42;
 
                     let bar = ((t * beat_hz / 4.0) as usize) % 4;
-                    let roots = [110.0_f32, 87.31, 98.0, 82.41]; // A2, F2, G2, E2
+                    let roots = [110.0_f32, 87.31, 98.0, 82.41];
                     let r = roots[bar];
                     let pad_l = (2.0 * PI * r * t).sin() * 0.14
                         + (2.0 * PI * (r * 1.5) * t).sin() * 0.10
@@ -1379,77 +1948,145 @@ fn decoder_thread_loop(
                 }
             }
             ActiveSource::File(fs) => {
-                // Flush leftover resampled stereo samples first
-                if fs.pending_offset < fs.pending_stereo.len() {
-                    let remaining = &fs.pending_stereo[fs.pending_offset..];
-                    let pushed = rb_prod.push_slice(remaining);
-                    fs.pending_offset += pushed;
-                    if fs.pending_offset < fs.pending_stereo.len() {
-                        thread::sleep(Duration::from_millis(6));
-                        continue;
+                // Check whether we should enter equal-power crossfade now
+                if !crossfade_active && queued_next.is_some() && active_duration_ms > 0 {
+                    let fade_ms = effective_crossfade_ms(active_duration_ms, &cfg);
+                    if fade_ms > 0 {
+                        let decoded_ms = active_seek_base_ms
+                            .saturating_add(active_frames_decoded.saturating_mul(1000) / out_sample_rate.max(1) as u64);
+                        if decoded_ms.saturating_add(fade_ms) >= active_duration_ms {
+                            crossfade_active = true;
+                            crossfade_pos_frames = 0;
+                            crossfade_total_frames =
+                                (fade_ms.saturating_mul(out_sample_rate.max(1) as u64) / 1000).max(1);
+                            next_frames_decoded = 0;
+                        }
                     }
-                    fs.pending_stereo.clear();
-                    fs.pending_offset = 0;
                 }
 
-                match fs.format.next_packet() {
-                    Ok(packet) => {
-                        if packet.track_id() != fs.track_id {
-                            continue;
-                        }
-                        match fs.decoder.decode(&packet) {
-                            Ok(decoded) => {
-                                let spec = *decoded.spec();
-                                let frames = decoded.frames();
-                                if frames == 0 {
-                                    continue;
-                                }
-                                let buf = sample_buf.get_or_insert_with(|| {
-                                    SampleBuffer::<f32>::new(decoded.capacity() as u64, spec)
-                                });
-                                if buf.capacity() < frames {
-                                    *buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
-                                }
-                                buf.copy_interleaved_ref(decoded);
-                                fs.resampler.process_interleaved_to_stereo(
-                                    buf.samples(),
-                                    fs.src_channels,
-                                    &mut resampled_scratch,
-                                );
-                                let pushed = rb_prod.push_slice(&resampled_scratch);
-                                if pushed < resampled_scratch.len() {
-                                    fs.pending_stereo.clear();
-                                    fs.pending_stereo
-                                        .extend_from_slice(&resampled_scratch[pushed..]);
-                                    fs.pending_offset = 0;
-                                }
-                            }
-                            Err(SymphoniaError::DecodeError(_)) => continue,
-                            Err(_) => {
-                                shared.decoder_finished.store(true, Ordering::Relaxed);
-                            }
-                        }
-                    }
-                    Err(SymphoniaError::ResetRequired) => {
-                        fs.decoder.reset();
-                    }
-                    Err(SymphoniaError::IoError(err))
-                        if err.kind() == std::io::ErrorKind::Interrupted =>
-                    {
-                        source = ActiveSource::None;
-                    }
-                    Err(SymphoniaError::IoError(err))
-                        if err.kind() == std::io::ErrorKind::UnexpectedEof =>
-                    {
-                        shared.decoder_finished.store(true, Ordering::Relaxed);
-                    }
-                    Err(SymphoniaError::IoError(err)) => {
+                let max_frames = (vacant_samples / 2).min(1024);
+
+                if crossfade_active {
+                    let Some(qn) = queued_next.as_mut() else {
+                        crossfade_active = false;
+                        continue;
+                    };
+                    let (a_frames, a_err) = fs.pull_stereo_frames(
+                        max_frames,
+                        &mut active_chunk,
+                        &mut active_sample_buf,
+                        &mut resampled_scratch,
+                    );
+                    if let Some(err) = a_err {
                         if let Ok(mut guard) = shared.playback_error.lock() {
-                            *guard = Some(format!("Audio stream interrupted: {err}"));
+                            *guard = Some(err);
                         }
-                        shared.decoder_finished.store(true, Ordering::Relaxed);
                     }
-                    Err(_) => {
+                    let (n_frames, _n_err) = qn.fs.pull_stereo_frames(
+                        max_frames,
+                        &mut next_chunk,
+                        &mut next_sample_buf,
+                        &mut next_resampled_scratch,
+                    );
+
+                    let out_gain = target_active_gain;
+                    let in_gain = compute_loudness_gain(
+                        qn.loudness_db,
+                        cfg.loudness_norm_enabled,
+                        cfg.loudness_target_db,
+                    );
+                    mix_crossfade_stereo(
+                        &active_chunk,
+                        &next_chunk,
+                        &mut active_gain,
+                        out_gain,
+                        in_gain,
+                        smooth_coeff,
+                        &mut crossfade_pos_frames,
+                        crossfade_total_frames,
+                        &mut mix_chunk,
+                    );
+                    active_frames_decoded = active_frames_decoded.saturating_add(a_frames as u64);
+                    next_frames_decoded = next_frames_decoded.saturating_add(n_frames as u64);
+
+                    if !mix_chunk.is_empty() {
+                        let _ = rb_prod.push_slice(&mix_chunk);
+                    }
+
+                    // Let the incoming track complete its full S-curve fade-in even if the
+                    // outgoing track's actual decoded audio ended slightly before duration_ms.
+                    let next_done = qn.fs.hit_eof || qn.fs.aborted;
+                    if crossfade_pos_frames >= crossfade_total_frames || next_done {
+                        if let Some(next_src) = queued_next.take() {
+                            crossfade_active = false;
+                            crossfade_pos_frames = 0;
+                            crossfade_total_frames = 0;
+                            let started_frames = next_frames_decoded;
+                            next_frames_decoded = 0;
+                            promote_queued_source(
+                                &shared,
+                                next_src,
+                                &mut active_gain,
+                                &mut active_frames_decoded,
+                                &mut active_seek_base_ms,
+                                &mut active_duration_ms,
+                                &mut active_loudness_db,
+                                &mut source,
+                                started_frames,
+                            );
+                        }
+                    }
+                    continue;
+                }
+
+                let (frames_read, err_opt) = fs.pull_stereo_frames(
+                    max_frames,
+                    &mut active_chunk,
+                    &mut active_sample_buf,
+                    &mut resampled_scratch,
+                );
+                if let Some(err) = err_opt {
+                    if let Ok(mut guard) = shared.playback_error.lock() {
+                        *guard = Some(err);
+                    }
+                }
+
+                if frames_read > 0 {
+                    // Apply smoothed per-track loudness normalization gain before pushing to ring buffer
+                    let needs_gain =
+                        (target_active_gain - 1.0).abs() > 1e-4 || (active_gain - 1.0).abs() > 1e-4;
+                    if needs_gain {
+                        for frame in active_chunk.chunks_exact_mut(2) {
+                            active_gain += (target_active_gain - active_gain) * smooth_coeff;
+                            frame[0] = (frame[0] * active_gain).clamp(-1.0, 1.0);
+                            frame[1] = (frame[1] * active_gain).clamp(-1.0, 1.0);
+                        }
+                    } else {
+                        active_gain = target_active_gain;
+                    }
+                    let _ = rb_prod.push_slice(&active_chunk);
+                    active_frames_decoded = active_frames_decoded.saturating_add(frames_read as u64);
+                }
+
+                if fs.aborted {
+                    source = ActiveSource::None;
+                    queued_next = None;
+                } else if fs.hit_eof {
+                    if (cfg.gapless_enabled || cfg.crossfade_enabled) && queued_next.is_some() {
+                        if let Some(next_src) = queued_next.take() {
+                            promote_queued_source(
+                                &shared,
+                                next_src,
+                                &mut active_gain,
+                                &mut active_frames_decoded,
+                                &mut active_seek_base_ms,
+                                &mut active_duration_ms,
+                                &mut active_loudness_db,
+                                &mut source,
+                                0,
+                            );
+                        }
+                    } else {
                         shared.decoder_finished.store(true, Ordering::Relaxed);
                     }
                 }
@@ -1656,6 +2293,141 @@ mod tests {
         let pkt_after = fs.format.next_packet().expect("packet after backward seek");
         let decoded_after = fs.decoder.decode(&pkt_after).expect("decode after backward seek");
         assert!(decoded_after.frames() > 0);
+    }
+
+    #[test]
+    fn computes_clamped_loudness_gain() {
+        // Disabled or missing loudness always yields unity gain
+        assert!((compute_loudness_gain(Some(6.0), false, -14.0) - 1.0).abs() < 1e-6);
+        assert!((compute_loudness_gain(None, true, -14.0) - 1.0).abs() < 1e-6);
+
+        // Track at 0 dB (exact -14 LUFS) with -14 target -> 1.0
+        assert!((compute_loudness_gain(Some(0.0), true, -14.0) - 1.0).abs() < 1e-5);
+
+        // +6 dB louder than -14 LUFS -> attenuate by -6 dB (~0.501)
+        let atten = compute_loudness_gain(Some(6.0), true, -14.0);
+        assert!((atten - 10.0_f32.powf(-6.0 / 20.0)).abs() < 1e-5);
+
+        // Quiet track -12 dB -> clamped to +6 dB max boost (~1.995)
+        let max_boost = compute_loudness_gain(Some(-12.0), true, -14.0);
+        assert!((max_boost - 10.0_f32.powf(6.0 / 20.0)).abs() < 1e-5);
+
+        // Extremely loud track +25 dB -> clamped to -18 dB max cut
+        let max_cut = compute_loudness_gain(Some(25.0), true, -14.0);
+        assert!((max_cut - 10.0_f32.powf(-18.0 / 20.0)).abs() < 1e-5);
+
+        // Target -16 dB ("Quiet") lowers a 0 dB track by 2 dB
+        let quiet = compute_loudness_gain(Some(0.0), true, -16.0);
+        assert!((quiet - 10.0_f32.powf(-2.0 / 20.0)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn equal_power_curve_preserves_energy() {
+        for step in 0..=20 {
+            let t = step as f32 / 20.0;
+            let (out_g, in_g) = equal_power_gains(t);
+            let power = out_g * out_g + in_g * in_g;
+            assert!(
+                (power - 1.0).abs() < 1e-5,
+                "Expected unit energy at t={t}, got {power}"
+            );
+        }
+        assert!((equal_power_gains(0.0).0 - 1.0).abs() < 1e-6);
+        assert!(equal_power_gains(0.0).1.abs() < 1e-6);
+        assert!(equal_power_gains(1.0).0.abs() < 1e-6);
+        assert!((equal_power_gains(1.0).1 - 1.0).abs() < 1e-6);
+        // S-curve warp eases gently near both ends (smaller delta at start than midpoint)
+        let start_delta = equal_power_gains(0.05).1 - equal_power_gains(0.0).1;
+        let mid_delta = equal_power_gains(0.55).1 - equal_power_gains(0.50).1;
+        assert!(start_delta < mid_delta, "expected smooth ease-in slope at t=0");
+        // Soft limiter stays transparent below threshold and rounds off overlap peaks
+        assert!((soft_limit(0.5) - 0.5).abs() < 1e-6);
+        assert!(soft_limit(1.5) < 1.0 && soft_limit(1.5) > 0.92);
+    }
+
+    #[test]
+    fn dual_source_gapless_and_crossfade_transition() {
+        fn write_const_wav(path: &PathBuf, value: i16, frames: u32) {
+            let sr = 48_000_u32;
+            let data_size = frames * 4;
+            let mut bytes = Vec::with_capacity(44 + data_size as usize);
+            bytes.extend_from_slice(b"RIFF");
+            bytes.extend_from_slice(&(36 + data_size).to_le_bytes());
+            bytes.extend_from_slice(b"WAVEfmt ");
+            bytes.extend_from_slice(&16_u32.to_le_bytes());
+            bytes.extend_from_slice(&1_u16.to_le_bytes());
+            bytes.extend_from_slice(&2_u16.to_le_bytes());
+            bytes.extend_from_slice(&sr.to_le_bytes());
+            bytes.extend_from_slice(&(sr * 4).to_le_bytes());
+            bytes.extend_from_slice(&4_u16.to_le_bytes());
+            bytes.extend_from_slice(&16_u16.to_le_bytes());
+            bytes.extend_from_slice(b"data");
+            bytes.extend_from_slice(&data_size.to_le_bytes());
+            for _ in 0..(frames * 2) {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            std::fs::write(path, &bytes).expect("write test wav");
+        }
+
+        let dir = std::env::temp_dir();
+        let wav_a = dir.join("sonido_dual_src_a.wav");
+        let wav_b = dir.join("sonido_dual_src_b.wav");
+        write_const_wav(&wav_a, 16_384, 512);
+        write_const_wav(&wav_b, 8_192, 512);
+
+        let (mut fs_a, _) = open_file_source(&wav_a, 48_000).expect("open wav a");
+        let (mut fs_b, _) = open_file_source(&wav_b, 48_000).expect("open wav b");
+        let mut buf_a = None;
+        let mut buf_b = None;
+        let mut scratch_a = Vec::new();
+        let mut scratch_b = Vec::new();
+        let mut chunk_a = Vec::new();
+        let mut chunk_b = Vec::new();
+        let mut mixed = Vec::new();
+
+        let (na, _) = fs_a.pull_stereo_frames(512, &mut chunk_a, &mut buf_a, &mut scratch_a);
+        let (nb, _) = fs_b.pull_stereo_frames(512, &mut chunk_b, &mut buf_b, &mut scratch_b);
+        assert_eq!(na, 512);
+        assert_eq!(nb, 512);
+
+        // Verify equal-power crossfade starts near A (~0.5) and finishes near B (~0.25)
+        let mut cf_pos = 0_u64;
+        let mut cf_active_gain = 1.0_f32;
+        mix_crossfade_stereo(
+            &chunk_a,
+            &chunk_b,
+            &mut cf_active_gain,
+            1.0,
+            1.0,
+            1.0,
+            &mut cf_pos,
+            512,
+            &mut mixed,
+        );
+        assert_eq!(cf_pos, 512);
+        assert_eq!(mixed.len(), 1024);
+        assert!((mixed[0] - 0.5).abs() < 0.01, "start sample should match A: {}", mixed[0]);
+        assert!((mixed[1022] - 0.25).abs() < 0.01, "end sample should match B: {}", mixed[1022]);
+
+        // Verify gapless concatenation yields zero missing frames
+        let (na_rest, _) = fs_a.pull_stereo_frames(64, &mut chunk_a, &mut buf_a, &mut scratch_a);
+        assert_eq!(na_rest, 0);
+        assert!(fs_a.hit_eof);
+
+        // Short tracks (<10s) must never crossfade
+        let cfg = PlaybackConfig {
+            gapless_enabled: true,
+            crossfade_enabled: true,
+            crossfade_secs: 6.0,
+            loudness_norm_enabled: false,
+            loudness_target_db: -14.0,
+        };
+        assert_eq!(effective_crossfade_ms(5_000, &cfg), 0);
+        assert_eq!(effective_crossfade_ms(16_000, &cfg), 4_000);
+        assert_eq!(effective_crossfade_ms(180_000, &cfg), 6_000);
+
+        let _ = std::fs::remove_file(&wav_a);
+        let _ = std::fs::remove_file(&wav_b);
     }
 
     #[test]

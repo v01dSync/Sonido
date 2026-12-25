@@ -2,21 +2,21 @@
 
 ## Latest Release
 
-### Custom Backgrounds (Images, GIFs & Video)
-- Switched custom wallpapers to native lossless file streaming (`sonidobg://` with HTTP `206` range requests) — zero quality loss, instant loading, and no `localStorage` size limit.
-- Added support for animated **GIF** and looping **`.mp4` / `.m4v` / `.webm` / `.mov`** video backgrounds (videos automatically pause when unfocused/minimized).
-- Set default album-art blur to **`32%`** when no custom background is set (and restored automatically on **Reset to Album Art**), while picking a custom wallpaper resets blur to **`0%`**.
+### Gapless Playback, Crossfade & Loudness Normalization
+- Added dual-source **Gapless Playback** (enabled by default) for seamless track transitions without resetting the audio ring buffer.
+- Added **Equal-Power Crossfade (`1.0s–12.0s`)** (OFF by default) using a raised-cosine S-curve envelope, per-sample gain smoothing, and soft-knee peak limiting for smooth blends (automatically skipped on Repeat One, manual skips, and tracks under 10 s).
+- Added **Loudness Normalization** (OFF by default) using YouTube `loudnessDb` metadata and local `REPLAYGAIN` / `R128` tags (clamped `[-18, +6] dB`) with **Quiet (`-16 dB`)**, **Normal (`-14 dB`)**, and **Loud (`-11 dB`)** targets.
+- Added the **Playback Transitions & Loudness** card in **Settings**, persisted to `playback_config.json`.
 
-### Multi-Monitor Ambient Edge Glow
-- Added auto-detection of connected displays with an **Ambient Edge Glow Displays** card in **Settings** (plus the topbar Glow popover).
-- Added display modes: **Follow App Window** (default — moves glow when dragging Sonido to another monitor), **All Monitors** (60 Hz FFT synced across every screen), and **Specific Monitor**.
-
-### Spotify Sync & Playlists
-- Fixed incomplete Spotify playlists by paginating up to **10,000 tracks** per playlist (`limit=100`), **5,000 Liked Songs**, and **1,000 playlists** (`limit=50`).
-- Live-refreshed imported and Spotify Web playlists on sync and on open instead of serving stale cached snapshots, and raised Web playlist discovery from 25 to 100.
-- Added automatic background refresh for open Spotify playlists when Sonido regains focus (and every 15 s while focused), plus a **↻ Sync** button in the playlist header.
+### Instant Lyrics Switching & Transition Sync
+- Added upcoming-track lyrics prefetching and synchronous cache emission on track change so synced lyrics switch instantaneously.
+- Fixed the race condition on gapless/crossfade transitions where `sonido://lyrics` arrived ahead of `sonido://track-transition`, eliminating persistent `NO LYRICS` states.
+- Added a clean `LOADING...` state while fetching uncached lyrics, snapped scroll to the top on new tracks, and tightened lyric line transition timing.
 
 ## Previous Updates
+- Custom Backgrounds: native lossless `sonidobg://` streaming for images, animated GIFs, and looping `.mp4` / `.m4v` / `.webm` / `.mov` videos, with `32%` default album-art blur and `0%` blur on custom wallpaper upload.
+- Multi-Monitor Ambient Edge Glow: auto-detect connected displays with **Follow App Window**, **All Monitors**, and **Specific Monitor** modes.
+- Spotify Sync & Playlists: full pagination up to 10,000 tracks / 5,000 Liked Songs / 1,000 playlists, live refresh on sync/open/focus, and a **↻ Sync** button.
 - Queue Management: **Clear Queue**, per-track remove (`✕`), replace-queue on playing a new song/playlist, and removed sidebar queue count badge.
 - Now Playing: hid redundant bottom dock on Now Playing and added inline volume slider with mute toggle and live `%`.
 - Added **Custom Background & Blur** upload and global `0%`–`100%` blur toggle/slider.

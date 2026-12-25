@@ -2,12 +2,77 @@ use std::path::Path;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::probe::Probe;
-use lofty::tag::Accessor;
+use lofty::tag::{Accessor, ItemKey};
 use walkdir::WalkDir;
 
 use crate::models::TrackInfo;
 
 const SUPPORTED_EXTENSIONS: &[&str] = &["mp3", "flac", "wav", "ogg", "m4a", "aac", "opus"];
+
+/// Parses ReplayGain dB string such as `"-6.42 dB"` or `"+1.5dB"` into `f32`.
+pub fn parse_replaygain_db(raw: &str) -> Option<f32> {
+    let cleaned = raw
+        .trim()
+        .trim_end_matches(|c: char| c.is_ascii_alphabetic() || c.is_whitespace());
+    let val: f32 = cleaned.trim().parse().ok()?;
+    if val.is_finite() && (-40.0..=30.0).contains(&val) {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+/// Reads ReplayGain / R128 loudness metadata from a local audio file and converts it
+/// to dB relative to YouTube's `-14 LUFS` reference (`+dB` = louder than `-14 LUFS`).
+pub fn read_track_loudness_db(path: &Path) -> Option<f32> {
+    let tagged_file = Probe::open(path).ok()?.read().ok()?;
+    let tag = tagged_file
+        .primary_tag()
+        .or_else(|| tagged_file.first_tag())?;
+
+    if let Some(raw) = tag
+        .get_string(&ItemKey::ReplayGainTrackGain)
+        .or_else(|| tag.get_string(&ItemKey::ReplayGainAlbumGain))
+    {
+        if let Some(gain_db) = parse_replaygain_db(raw) {
+            // ReplayGain targets -18 LUFS; relative to -14 LUFS: louder = -gain_db - 4.0
+            return Some((-gain_db - 4.0).clamp(-40.0, 20.0));
+        }
+    }
+
+    for item in tag.items() {
+        let key_upper = format!("{:?}", item.key()).to_ascii_uppercase();
+        if let Some(val_str) = item.value().text() {
+            if key_upper.contains("R128_TRACK_GAIN") || key_upper.contains("R128_ALBUM_GAIN") {
+                if let Ok(q78) = val_str.trim().parse::<i32>() {
+                    let gain_db = q78 as f32 / 256.0;
+                    // R128 targets -23 LUFS; relative to -14 LUFS: louder = -gain_db - 9.0
+                    return Some((-gain_db - 9.0).clamp(-40.0, 20.0));
+                }
+            } else if key_upper.contains("REPLAYGAIN_TRACK_GAIN")
+                || key_upper.contains("REPLAYGAIN_ALBUM_GAIN")
+            {
+                if let Some(gain_db) = parse_replaygain_db(val_str) {
+                    return Some((-gain_db - 4.0).clamp(-40.0, 20.0));
+                }
+            }
+        }
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_replaygain_db_strings() {
+        assert_eq!(parse_replaygain_db("-6.42 dB"), Some(-6.42));
+        assert_eq!(parse_replaygain_db("+2.5dB"), Some(2.5));
+        assert_eq!(parse_replaygain_db("invalid"), None);
+    }
+}
 
 pub fn is_supported_audio(path: &Path) -> bool {
     path.extension()

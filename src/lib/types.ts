@@ -226,3 +226,16 @@ export interface AppUpdateState {
   lastCheckedMs: number | null;
   error: string | null;
 }
+
+export interface PlaybackConfig {
+  gaplessEnabled: boolean;
+  crossfadeEnabled: boolean;
+  crossfadeSecs: number;
+  loudnessNormEnabled: boolean;
+  loudnessTargetDb: number;
+}
+
+export interface TrackTransitionEvent {
+  track: TrackInfo;
+  snapshot: PlaybackSnapshot;
+}

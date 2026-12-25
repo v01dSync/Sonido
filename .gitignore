@@ -48,3 +48,8 @@ desktop.ini
 
 # Local reference files
 reference/
+
+# Local TODO tracker & dev status webhook
+TODO.md
+.dev-webhook.url
+scripts/dev-status.ps1
