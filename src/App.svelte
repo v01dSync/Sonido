@@ -15,6 +15,7 @@
   import {
     clearAudioCache,
     clearCustomBackground,
+    clearMuzoKey,
     clearQueuedNext,
     connectSpotifyAccount,
     connectSpotifyCookie,
@@ -35,6 +36,7 @@
     getGlowConfig,
     getLyricsConfig,
     getMonitors,
+    getMuzoStatus,
     getPlaybackConfig,
     getPlaybackState,
     getPlaylistTracks,
@@ -52,6 +54,7 @@
     prefetchTrack,
     queueNextTrack,
     recordTrackListen,
+    refreshMuzoUsage,
     refreshTasteRecommendations,
     removeDownloadedTrack,
     scanFiles,
@@ -64,6 +67,7 @@
     setEqConfig,
     setGlowConfig,
     setLyricsConfig,
+    setMuzoConfig,
     setPlaybackConfig,
     setPlaying,
     setSpotifyClientId,
@@ -109,6 +113,7 @@
     LyricsConfig,
     LyricsTrack,
     MonitorInfo,
+    MuzoStatus,
     PlaybackConfig,
     PlaylistSummary,
     ResolverStatus,
@@ -182,12 +187,33 @@
 
   let resolverStatus = $state<ResolverStatus | null>(null);
   let discordRpcStatus = $state<DiscordRpcStatus | null>(null);
+  let muzoStatus = $state<MuzoStatus>({
+    enabled: false,
+    hasKey: false,
+    keyHint: null,
+    autoAddMissing: true,
+    used: 0,
+    limit: 0,
+    remaining: 0,
+    totalStreams: 0,
+    lastCheckedMs: null,
+    lastError: null,
+  });
+  const muzoLyricsAvailable = $derived(
+    muzoStatus.enabled && muzoStatus.hasKey && (muzoStatus.limit === 0 || muzoStatus.remaining > 0),
+  );
+  const availableLyricsProviders = $derived(
+    muzoLyricsAvailable
+      ? [...LYRICS_PROVIDERS, { id: "muzo", label: "Muzo" } as const]
+      : LYRICS_PROVIDERS,
+  );
   let playbackConfig = $state<PlaybackConfig>({
     gaplessEnabled: true,
     crossfadeEnabled: false,
     crossfadeSecs: 4,
     loudnessNormEnabled: false,
     loudnessTargetDb: -14,
+    preferredAudioQuality: "highest",
   });
   let stagedNextTrackId: string | null = null;
   let stagingNextInFlight = false;
@@ -482,7 +508,9 @@
   }
 
   const activeLyricsProviderLabel = $derived.by(
-    () => LYRICS_PROVIDERS.find((p) => p.id === (lyricsConfig.provider || "auto"))?.label ?? "Auto (Best Sync)",
+    () =>
+      availableLyricsProviders.find((p) => p.id === (lyricsConfig.provider || "auto"))?.label ??
+      "Auto (Best Sync)",
   );
 
   function appendTracks(tracks: TrackInfo[]): number {
@@ -920,6 +948,54 @@
       discordRpcStatus = await getDiscordRpcStatus();
     } catch {
       // Ignore non-fatal status check
+    }
+  }
+
+  async function handleSetMuzoConfig(params: {
+    enabled?: boolean;
+    apiKey?: string;
+    autoAddMissing?: boolean;
+  }) {
+    try {
+      muzoStatus = await setMuzoConfig(params);
+      if (
+        (!muzoStatus.enabled ||
+          !muzoStatus.hasKey ||
+          (muzoStatus.limit > 0 && muzoStatus.remaining === 0)) &&
+        lyricsConfig.provider === "muzo"
+      ) {
+        await updateLyricsConfig({ provider: "auto" });
+      }
+      refreshResolverStatus();
+    } catch (e) {
+      errorMsg = String(e);
+    }
+  }
+
+  async function handleRefreshMuzoUsage() {
+    try {
+      muzoStatus = await refreshMuzoUsage();
+      if (
+        muzoStatus.limit > 0 &&
+        muzoStatus.remaining === 0 &&
+        lyricsConfig.provider === "muzo"
+      ) {
+        await updateLyricsConfig({ provider: "auto" });
+      }
+    } catch (e) {
+      errorMsg = String(e);
+    }
+  }
+
+  async function handleClearMuzoKey() {
+    try {
+      muzoStatus = await clearMuzoKey();
+      if (lyricsConfig.provider === "muzo") {
+        await updateLyricsConfig({ provider: "auto" });
+      }
+      refreshResolverStatus();
+    } catch (e) {
+      errorMsg = String(e);
     }
   }
 
@@ -1739,6 +1815,9 @@
     getPlaybackConfig().then((cfg) => {
       if (!disposed) playbackConfig = cfg;
     }).catch(() => {});
+    getMuzoStatus().then((st) => {
+      if (!disposed) muzoStatus = st;
+    }).catch(() => {});
     getAccountsLibrary().then((lib) => {
       if (!disposed) accountsLibrary = lib;
     }).catch(() => {});
@@ -1782,6 +1861,17 @@
     });
     const unlistenMonitorsPromise = listen<MonitorInfo[]>("sonido://monitors-updated", (event) => {
       monitors = event.payload;
+    });
+    const unlistenMuzoPromise = listen<MuzoStatus>("sonido://muzo-status", (event) => {
+      muzoStatus = event.payload;
+      if (
+        (!event.payload.enabled ||
+          !event.payload.hasKey ||
+          (event.payload.limit > 0 && event.payload.remaining === 0)) &&
+        lyricsConfig.provider === "muzo"
+      ) {
+        void updateLyricsConfig({ provider: "auto" });
+      }
     });
     const unlistenTransitionPromise = listen<TrackTransitionEvent>(
       "sonido://track-transition",
@@ -2038,6 +2128,7 @@
       unlistenLyricsPromise.then((u) => u());
       unlistenLyricsCfgPromise.then((u) => u());
       unlistenMonitorsPromise.then((u) => u());
+      unlistenMuzoPromise.then((u) => u());
       unlistenTransitionPromise.then((u) => u());
       unlistenAccountsPromise.then((u) => u());
       unlistenDownloadsPromise.then((u) => u());
@@ -2350,7 +2441,7 @@
                 value={lyricsConfig.provider || "auto"}
                 onchange={(e) => selectLyricsProvider((e.target as HTMLSelectElement).value)}
               >
-                {#each LYRICS_PROVIDERS as p (p.id)}
+                {#each availableLyricsProviders as p (p.id)}
                   <option value={p.id}>{p.label}</option>
                 {/each}
               </select>
@@ -2921,7 +3012,7 @@
                 {#if showLyricsProviderMenu}
                   <div class="popover lp-menu" role="menu">
                     <div class="pop-row"><strong>Lyrics Provider</strong></div>
-                    {#each LYRICS_PROVIDERS as p (p.id)}
+                    {#each availableLyricsProviders as p (p.id)}
                       {@const selected = (lyricsConfig.provider || "auto") === p.id}
                       <button
                         type="button"
@@ -3030,6 +3121,7 @@
           {preferredDevice}
           {resolverStatus}
           {discordRpcStatus}
+          {muzoStatus}
           {playbackConfig}
           {appUpdate}
           {eqState}
@@ -3050,6 +3142,9 @@
           onSetDownloadConfig={handleSetDownloadConfig}
           onSetDiscordRpcConfig={handleSetDiscordRpcConfig}
           onRefreshDiscordRpcStatus={refreshDiscordRpcStatus}
+          onSetMuzoConfig={handleSetMuzoConfig}
+          onRefreshMuzoUsage={handleRefreshMuzoUsage}
+          onClearMuzoKey={handleClearMuzoKey}
           onUpdatePlaybackConfig={handleUpdatePlaybackConfig}
           onCheckUpdate={() => runAppUpdate(false)}
           onOpenWhatsNew={() => openWhatsNewModal(appUpdate.currentVersion, true)}

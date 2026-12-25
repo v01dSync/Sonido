@@ -14,6 +14,7 @@ import type {
   LyricsConfig,
   LyricsTrack,
   MonitorInfo,
+  MuzoStatus,
   PlaybackConfig,
   PlaybackSnapshot,
   ResolverStatus,
@@ -139,6 +140,30 @@ export function queueNextTrack(track: TrackInfo): Promise<void> {
 
 export function clearQueuedNext(): Promise<void> {
   return invoke<void>("clear_queued_next");
+}
+
+export function getMuzoStatus(): Promise<MuzoStatus> {
+  return invoke<MuzoStatus>("get_muzo_status");
+}
+
+export function setMuzoConfig(params: {
+  enabled?: boolean;
+  apiKey?: string;
+  autoAddMissing?: boolean;
+}): Promise<MuzoStatus> {
+  return invoke<MuzoStatus>("set_muzo_config", {
+    enabled: params.enabled ?? null,
+    apiKey: params.apiKey ?? null,
+    autoAddMissing: params.autoAddMissing ?? null,
+  });
+}
+
+export function refreshMuzoUsage(): Promise<MuzoStatus> {
+  return invoke<MuzoStatus>("refresh_muzo_usage");
+}
+
+export function clearMuzoKey(): Promise<MuzoStatus> {
+  return invoke<MuzoStatus>("clear_muzo_key");
 }
 
 export function getPlaybackConfig(): Promise<PlaybackConfig> {

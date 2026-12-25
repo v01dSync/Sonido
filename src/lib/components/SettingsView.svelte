@@ -11,7 +11,9 @@
     EqStateResponse,
     GlowConfig,
     MonitorInfo,
+    MuzoStatus,
     PlaybackConfig,
+    PreferredAudioQuality,
     ResolverStatus,
     SyncedLibraryPayload,
   } from "../types";
@@ -28,6 +30,7 @@
     preferredDevice: string | null;
     resolverStatus: ResolverStatus | null;
     discordRpcStatus: DiscordRpcStatus | null;
+    muzoStatus: MuzoStatus;
     playbackConfig: PlaybackConfig;
     appUpdate: AppUpdateState;
     eqState: EqStateResponse;
@@ -48,6 +51,13 @@
     onSetDownloadConfig: (maxBytes?: number, autoCachePlays?: number) => Promise<void>;
     onSetDiscordRpcConfig: (config: DiscordRpcConfig) => Promise<void>;
     onRefreshDiscordRpcStatus: () => void;
+    onSetMuzoConfig: (params: {
+      enabled?: boolean;
+      apiKey?: string;
+      autoAddMissing?: boolean;
+    }) => Promise<void>;
+    onRefreshMuzoUsage: () => Promise<void>;
+    onClearMuzoKey: () => Promise<void>;
     onUpdatePlaybackConfig: (patch: Partial<PlaybackConfig>) => Promise<void>;
     onCheckUpdate: () => Promise<void>;
     onOpenWhatsNew?: () => void;
@@ -80,6 +90,7 @@
     preferredDevice,
     resolverStatus,
     discordRpcStatus,
+    muzoStatus,
     playbackConfig,
     appUpdate,
     eqState,
@@ -100,6 +111,9 @@
     onSetDownloadConfig,
     onSetDiscordRpcConfig,
     onRefreshDiscordRpcStatus,
+    onSetMuzoConfig,
+    onRefreshMuzoUsage,
+    onClearMuzoKey,
     onUpdatePlaybackConfig,
     onCheckUpdate,
     onOpenWhatsNew,
@@ -150,6 +164,36 @@
   let pasteName = $state("");
   let pasteText = $state("");
   let pasteError = $state<string | null>(null);
+  let muzoKeyInput = $state("");
+  let isSavingMuzo = $state(false);
+  let isRefreshingMuzo = $state(false);
+
+  const muzoQuotaPct = $derived(
+    muzoStatus.limit > 0
+      ? Math.min(100, Math.round((muzoStatus.remaining / muzoStatus.limit) * 100))
+      : 0,
+  );
+
+  async function submitMuzoKey() {
+    const trimmed = muzoKeyInput.trim();
+    if (!trimmed) return;
+    isSavingMuzo = true;
+    try {
+      await onSetMuzoConfig({ apiKey: trimmed, enabled: true });
+      muzoKeyInput = "";
+    } finally {
+      isSavingMuzo = false;
+    }
+  }
+
+  async function handleRefreshMuzo() {
+    isRefreshingMuzo = true;
+    try {
+      await onRefreshMuzoUsage();
+    } finally {
+      isRefreshingMuzo = false;
+    }
+  }
 
   let ytmCookieOpen = $state(false);
   let ytmCookieInput = $state("");
@@ -178,6 +222,13 @@
     { label: "Quiet (-16 dB)", db: -16 },
     { label: "Normal (-14 dB)", db: -14 },
     { label: "Loud (-11 dB)", db: -11 },
+  ];
+  const AUDIO_QUALITY_OPTIONS: { value: PreferredAudioQuality; label: string }[] = [
+    { value: "highest", label: "Highest Available (FLAC → 320k → 256k → 128k)" },
+    { value: "lossless", label: "Lossless FLAC (falls back to 320k / YTM)" },
+    { value: "320k", label: "High · 320 kbps AAC (skips FLAC)" },
+    { value: "256k", label: "Standard High · 256 kbps AAC (YTM Premium)" },
+    { value: "128k", label: "Data Saver · ~128 kbps AAC" },
   ];
 
   let customSizeInput = $state("");
@@ -660,6 +711,29 @@
           <p>
             Gapless is on by default for seamless playback; Crossfade and Loudness Normalization start off.
           </p>
+        </div>
+      </div>
+
+      <div class="bg-blur-controls">
+        <div class="card-row">
+          <div>
+            <strong>Preferred Audio Quality</strong>
+            <p class="bg-sub">Applies to new streams and downloads (defaults to Highest Available).</p>
+          </div>
+          <select
+            class="glass-select"
+            aria-label="Preferred Audio Quality"
+            value={playbackConfig.preferredAudioQuality ?? "highest"}
+            onchange={(e) =>
+              onUpdatePlaybackConfig({
+                preferredAudioQuality: (e.currentTarget as HTMLSelectElement)
+                  .value as PreferredAudioQuality,
+              })}
+          >
+            {#each AUDIO_QUALITY_OPTIONS as opt (opt.value)}
+              <option value={opt.value}>{opt.label}</option>
+            {/each}
+          </select>
         </div>
       </div>
 
@@ -1261,6 +1335,116 @@
           </div>
         </div>
       </div>
+    </div>
+
+    <!-- Downloads & Offline Storage -->
+    <div class="glass-card span-wide">
+      <div class="card-top">
+        <div>
+          <div class="eq-title-row">
+            <h3>Lossless Audio (Muzo Data API)</h3>
+            <span
+              class="eq-badge"
+              class:active={muzoStatus.enabled && muzoStatus.hasKey && (muzoStatus.limit === 0 || muzoStatus.remaining > 0)}
+            >
+              {#if !muzoStatus.enabled}
+                OFF
+              {:else if !muzoStatus.hasKey}
+                KEY REQUIRED
+              {:else if muzoStatus.limit > 0 && muzoStatus.remaining === 0}
+                QUOTA USED
+              {:else}
+                ACTIVE
+              {/if}
+            </span>
+          </div>
+          <p>
+            Adds source-native <strong>FLAC lossless</strong> playback, <strong>320 kbps AAC</strong> fallback, and optional <strong>syllable-synced lyrics</strong> (shown in Lyrics Provider when credits remain).
+            Get a free API key (100 req/day, unlimited streaming) at
+            <a href="https://data.kouzu.in/console" target="_blank" rel="noopener noreferrer" class="text-link-mini">data.kouzu.in/console</a>.
+          </p>
+        </div>
+        <button
+          type="button"
+          class="ios-switch"
+          class:on={muzoStatus.enabled}
+          aria-label="Toggle Lossless Audio API"
+          aria-pressed={muzoStatus.enabled}
+          onclick={() => onSetMuzoConfig({ enabled: !muzoStatus.enabled })}
+        >
+          <span class="knob"></span>
+        </button>
+      </div>
+
+      <div class="paste-row">
+        <input
+          type="password"
+          class="glass-input"
+          autocomplete="off"
+          placeholder={muzoStatus.hasKey ? `Saved key: ${muzoStatus.keyHint ?? "••••••••"} (paste new key to replace)` : "Paste your muzo_live_... API key"}
+          bind:value={muzoKeyInput}
+          onkeydown={(e) => e.key === "Enter" && submitMuzoKey()}
+        />
+        <button
+          type="button"
+          class="glass-btn primary"
+          disabled={isSavingMuzo || !muzoKeyInput.trim()}
+          onclick={submitMuzoKey}
+        >
+          {isSavingMuzo ? "Saving..." : "Save Key"}
+        </button>
+        {#if muzoStatus.hasKey}
+          <button
+            type="button"
+            class="glass-btn"
+            disabled={isRefreshingMuzo}
+            onclick={handleRefreshMuzo}
+          >
+            {isRefreshingMuzo ? "Checking..." : "Refresh Quota"}
+          </button>
+          <button type="button" class="glass-btn" onclick={onClearMuzoKey}>
+            Clear Key
+          </button>
+        {/if}
+      </div>
+
+      {#if muzoStatus.hasKey}
+        <div class="update-progress-wrap">
+          <div class="update-progress-track">
+            <div class="update-progress-fill" style={`width: ${muzoQuotaPct}%`}></div>
+          </div>
+          <span class="dl-hint">
+            {#if muzoStatus.limit > 0}
+              <strong>{muzoStatus.remaining}</strong> / {muzoStatus.limit} credits remaining today (resets 00:00 UTC) · {muzoStatus.totalStreams} streams
+            {:else}
+              Key saved locally (DPAPI-encrypted). Click <strong>Refresh Quota</strong> or play a track to load today's limit.
+            {/if}
+          </span>
+        </div>
+
+        <div class="bg-blur-controls">
+          <div class="card-row">
+            <div>
+              <strong>Auto-Queue Missing Tracks</strong>
+              <p class="bg-sub">Sends played track IDs to <code>/api/v1/stream/add</code> (no quota) when missing from the catalog.</p>
+            </div>
+            <button
+              type="button"
+              class="ios-switch"
+              class:on={muzoStatus.autoAddMissing}
+              aria-label="Toggle Auto-Queue Missing Tracks"
+              aria-pressed={muzoStatus.autoAddMissing}
+              onclick={() => onSetMuzoConfig({ autoAddMissing: !muzoStatus.autoAddMissing })}
+            >
+              <span class="knob"></span>
+            </button>
+          </div>
+        </div>
+      {/if}
+
+      {#if muzoStatus.lastError}
+        <p class="dl-hint update-err">{muzoStatus.lastError}</p>
+      {/if}
     </div>
 
     <!-- Downloads & Offline Storage -->

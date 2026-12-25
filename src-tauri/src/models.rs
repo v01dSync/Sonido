@@ -166,6 +166,10 @@ fn default_loudness_target_db() -> f32 {
     -14.0
 }
 
+fn default_preferred_audio_quality() -> String {
+    String::from("highest")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackConfig {
@@ -179,6 +183,8 @@ pub struct PlaybackConfig {
     pub loudness_norm_enabled: bool,
     #[serde(default = "default_loudness_target_db")]
     pub loudness_target_db: f32,
+    #[serde(default = "default_preferred_audio_quality")]
+    pub preferred_audio_quality: String,
 }
 
 impl Default for PlaybackConfig {
@@ -189,6 +195,7 @@ impl Default for PlaybackConfig {
             crossfade_secs: default_crossfade_secs(),
             loudness_norm_enabled: false,
             loudness_target_db: default_loudness_target_db(),
+            preferred_audio_quality: default_preferred_audio_quality(),
         }
     }
 }

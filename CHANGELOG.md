@@ -2,18 +2,19 @@
 
 ## Latest Release
 
-### Gapless Playback, Crossfade & Loudness Normalization
-- Added dual-source **Gapless Playback** (enabled by default) for seamless track transitions without resetting the audio ring buffer.
-- Added **Equal-Power Crossfade (`1.0s–12.0s`)** (OFF by default) using a raised-cosine S-curve envelope, per-sample gain smoothing, and soft-knee peak limiting for smooth blends (automatically skipped on Repeat One, manual skips, and tracks under 10 s).
-- Added **Loudness Normalization** (OFF by default) using YouTube `loudnessDb` metadata and local `REPLAYGAIN` / `R128` tags (clamped `[-18, +6] dB`) with **Quiet (`-16 dB`)**, **Normal (`-14 dB`)**, and **Loud (`-11 dB`)** targets.
-- Added the **Playback Transitions & Loudness** card in **Settings**, persisted to `playback_config.json`.
+### Optional Lossless Audio & 320 kbps Fallback
+- Added optional Bring-Your-Own-Key (BYOK) **Lossless Audio (Muzo Data API)** support (**OFF by default**), with Windows DPAPI-encrypted local key storage and a masked key hint.
+- Uses dedicated `/api/v1/stream/lossless` (FLAC, verified via `fLaC` magic bytes) and `/api/v1/stream/aac` (320 kbps AAC) endpoints with automatic failover across all 3 CDN worker nodes and graceful fallback to YouTube Music on `404` / `429` / network errors.
+- Added truthful bitrate/tier labels (real FLAC `STREAMINFO` bit depth/sample rate and `320k AAC Fallback`), live daily quota readout (`remaining / limit`, resets `00:00 UTC`), and optional free `/api/v1/stream/add` queueing for missing tracks.
+- Added **Preferred Audio Quality** dropdown in **Settings → Playback Transitions & Loudness** defaulting to **Highest Available** (`highest`, `lossless`, `320k`, `256k`, `128k`).
 
-### Instant Lyrics Switching & Transition Sync
-- Added upcoming-track lyrics prefetching and synchronous cache emission on track change so synced lyrics switch instantaneously.
-- Fixed the race condition on gapless/crossfade transitions where `sonido://lyrics` arrived ahead of `sonido://track-transition`, eliminating persistent `NO LYRICS` states.
-- Added a clean `LOADING...` state while fetching uncached lyrics, snapped scroll to the top on new tracks, and tightened lyric line transition timing.
+### Lyrics Sync & Offline Downloads
+- Added the gated **`Muzo`** lyrics provider option (shown only when the API is enabled, key saved, and credits remain; auto-reverts to `Auto` on `0` credits and caches fetched lyrics locally).
+- Automatically downloads lyrics whenever a song is manually downloaded or auto-saved after 3 plays, strictly prioritizing **Syllable → Word → Line → Plain**.
+- Added support for LastWave `syllables` field alias and `"syllable"` / `"syllables"` / `"char"` sync types, ranked above plain word sync.
 
 ## Previous Updates
+- Gapless Playback, Equal-Power S-curve Crossfade (`1.0s–12.0s`), Loudness Normalization (`-16` / `-14` / `-11 dB`), and instant/prefetched lyrics switching with transition race fix.
 - Custom Backgrounds: native lossless `sonidobg://` streaming for images, animated GIFs, and looping `.mp4` / `.m4v` / `.webm` / `.mov` videos, with `32%` default album-art blur and `0%` blur on custom wallpaper upload.
 - Multi-Monitor Ambient Edge Glow: auto-detect connected displays with **Follow App Window**, **All Monitors**, and **Specific Monitor** modes.
 - Spotify Sync & Playlists: full pagination up to 10,000 tracks / 5,000 Liked Songs / 1,000 playlists, live refresh on sync/open/focus, and a **↻ Sync** button.

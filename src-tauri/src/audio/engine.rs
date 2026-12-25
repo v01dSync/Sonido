@@ -63,6 +63,13 @@ pub fn normalize_playback_config(mut cfg: PlaybackConfig) -> PlaybackConfig {
         cfg.loudness_target_db = LOUDNESS_REF_DB;
     }
     cfg.loudness_target_db = cfg.loudness_target_db.clamp(-20.0, -6.0);
+    cfg.preferred_audio_quality = match cfg.preferred_audio_quality.trim().to_ascii_lowercase().as_str() {
+        "lossless" => String::from("lossless"),
+        "320k" => String::from("320k"),
+        "256k" => String::from("256k"),
+        "128k" => String::from("128k"),
+        _ => String::from("highest"),
+    };
     cfg
 }
 
@@ -1179,11 +1186,14 @@ fn format_quality_label(
             None => format!("{codec_name} · {sr_khz} ({tier})"),
         }
     } else {
-        let is_ytm_premium = bitrate_kbps.unwrap_or(0) >= 200 && source != "local";
+        let is_aac_320 = bitrate_kbps.unwrap_or(0) >= 300 && source != "local";
+        let is_ytm_premium = bitrate_kbps.unwrap_or(0) >= 200 && bitrate_kbps.unwrap_or(0) < 300 && source != "local";
         let origin = match source {
             "local" => "Lossy",
+            "spotify" if is_aac_320 => "Spotify Match · 320k AAC",
             "spotify" if is_ytm_premium => "Spotify Match · YTM Premium",
             "spotify" => "Spotify Match · YouTube Lossy",
+            _ if is_aac_320 => "320k AAC Fallback",
             _ if is_ytm_premium => "YTM Premium",
             _ => "YouTube Stream · Lossy",
         };
@@ -2421,6 +2431,7 @@ mod tests {
             crossfade_secs: 6.0,
             loudness_norm_enabled: false,
             loudness_target_db: -14.0,
+            preferred_audio_quality: String::from("highest"),
         };
         assert_eq!(effective_crossfade_ms(5_000, &cfg), 0);
         assert_eq!(effective_crossfade_ms(16_000, &cfg), 4_000);

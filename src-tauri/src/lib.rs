@@ -27,7 +27,10 @@ use sources::accounts::{
 };
 use sources::cache::{AudioCacheManager, StreamPlayTarget};
 use sources::lyrics::{resolve_lyrics_for_track, LyricsCacheManager};
-use sources::puller::{resolve_audio_stream, resolve_video_id};
+use sources::muzo::{register_muzo_status_emitter, set_global_muzo, MuzoManager, MuzoStatus};
+use sources::puller::{
+    resolve_audio_stream, resolve_audio_stream_with_options, resolve_video_id, ResolvedStream,
+};
 use sources::search::search_music;
 use visuals::background::{
     build_background_response, clear_custom_background as remove_custom_bg_files,
@@ -59,6 +62,7 @@ pub struct AppState {
     pub playback_config_path: PathBuf,
     pub bg_dir: PathBuf,
     pub accounts: Arc<AccountsManager>,
+    pub muzo: Arc<MuzoManager>,
 }
 
 const YTM_LOGIN_WINDOW_LABEL: &str = "ytm-login";
@@ -67,7 +71,9 @@ const SPOTIFY_LOGIN_WINDOW_LABEL: &str = "spotify-login";
 impl AppState {
     fn resolver_status(&self) -> ResolverStatus {
         let (cache_bytes, cache_files, cache_limit_bytes, auto_cache_plays) = self.cache.stats();
-        let direct_streamer = if crate::sources::puller::has_ytm_session()
+        let direct_streamer = if self.muzo.can_use_api() {
+            String::from("Muzo Lossless FLAC + 320k AAC + YTM")
+        } else if crate::sources::puller::has_ytm_session()
             && crate::sources::puller::has_ytm_cipher_bridge()
         {
             String::from("YTM Premium WebRemix + VisionOS + Piped")
@@ -151,6 +157,80 @@ fn spawn_lyrics_refresh(app: AppHandle, state: &AppState, track: TrackInfo) {
         }
         let _ = app.emit("sonido://lyrics", &resolved);
     });
+}
+
+async fn resolve_best_stream(
+    state: &AppState,
+    track: &TrackInfo,
+    video_id: &str,
+) -> Result<ResolvedStream, String> {
+    let quality = state.engine.get_playback_config().preferred_audio_quality;
+    let try_muzo = matches!(quality.as_str(), "highest" | "lossless" | "320k");
+    let aac_only = quality == "320k";
+    let allow_premium = quality != "128k";
+    if try_muzo && state.muzo.can_use_api() {
+        if let Some(lossless_or_aac) = state
+            .muzo
+            .resolve_stream(&state.http, video_id, aac_only)
+            .await
+        {
+            return Ok(lossless_or_aac);
+        }
+    }
+    resolve_audio_stream_with_options(&state.http, track, allow_premium).await
+}
+
+fn spawn_download_lyrics(
+    http: reqwest::Client,
+    lyrics_cache: Arc<LyricsCacheManager>,
+    track: TrackInfo,
+) {
+    if track.is_demo || track.source == "demo" {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        // Skip network fetch only if we already have top-tier word/syllable sync cached offline.
+        if let Some(existing) = lyrics_cache.load_cached(&track) {
+            if existing.sync_mode == "word" {
+                return;
+            }
+        }
+        // Always download lyrics in priority order: syllable -> word -> line -> plain
+        let resolved =
+            resolve_lyrics_for_track(&http, &lyrics_cache, &track, false, Some("auto")).await;
+        if !resolved.lines.is_empty() {
+            lyrics_cache.save_cached(&track, &resolved);
+        }
+    });
+}
+
+#[tauri::command]
+fn get_muzo_status(state: State<'_, AppState>) -> MuzoStatus {
+    state.muzo.status()
+}
+
+#[tauri::command]
+async fn set_muzo_config(
+    state: State<'_, AppState>,
+    enabled: Option<bool>,
+    api_key: Option<String>,
+    auto_add_missing: Option<bool>,
+) -> Result<MuzoStatus, String> {
+    let mut status = state.muzo.set_config(enabled, api_key, auto_add_missing);
+    if status.has_key && status.enabled {
+        status = state.muzo.refresh_usage(&state.http).await;
+    }
+    Ok(status)
+}
+
+#[tauri::command]
+async fn refresh_muzo_usage(state: State<'_, AppState>) -> Result<MuzoStatus, String> {
+    Ok(state.muzo.refresh_usage(&state.http).await)
+}
+
+#[tauri::command]
+fn clear_muzo_key(state: State<'_, AppState>) -> MuzoStatus {
+    state.muzo.clear_key()
 }
 
 #[tauri::command]
@@ -1106,7 +1186,7 @@ async fn play_track(
         return Ok(snap);
     }
 
-    let resolved = resolve_audio_stream(&state.http, &track).await?;
+    let resolved = resolve_best_stream(&state, &track, &video_id).await?;
     let stream_loudness_db = resolved.loudness_db;
     match state
         .cache
@@ -1220,7 +1300,7 @@ async fn queue_next_track(
         return state.engine.queue_next_file(cached_path, track, loudness_db);
     }
 
-    let resolved = resolve_audio_stream(&state.http, &track).await?;
+    let resolved = resolve_best_stream(&state, &track, &video_id).await?;
     let stream_loudness_db = resolved.loudness_db;
     match state
         .cache
@@ -1368,6 +1448,11 @@ async fn download_track(
         return Ok(state.resolver_status());
     }
     if state.cache.is_track_downloaded(&track) {
+        spawn_download_lyrics(
+            state.http.clone(),
+            Arc::clone(&state.lyrics_cache),
+            track,
+        );
         return Ok(state.resolver_status());
     }
     if track.source == "spotify"
@@ -1379,10 +1464,14 @@ async fn download_track(
             }
         }
     }
-    let resolved = resolve_audio_stream(&state.http, &track).await?;
+    let resolved = match resolve_video_id(&state.http, &track).await {
+        Ok(vid) => resolve_best_stream(&state, &track, &vid).await?,
+        Err(_) => resolve_audio_stream(&state.http, &track).await?,
+    };
     if track.source != "spotify" {
         track.source_id = Some(resolved.video_id.clone());
     }
+    let lyrics_track = track.clone();
     match state
         .cache
         .start_or_attach_with_options(
@@ -1402,6 +1491,11 @@ async fn download_track(
                 .await?;
         }
     }
+    spawn_download_lyrics(
+        state.http.clone(),
+        Arc::clone(&state.lyrics_cache),
+        lyrics_track,
+    );
     let status = state.resolver_status();
     let _ = app.emit("sonido://downloads-updated", &status);
     Ok(status)
@@ -1469,6 +1563,11 @@ fn record_track_listen(
         .cache
         .record_qualified_listen(&key, Some(&track), listened_ms);
     if promoted {
+        spawn_download_lyrics(
+            state.http.clone(),
+            Arc::clone(&state.lyrics_cache),
+            track,
+        );
         let status = state.resolver_status();
         let _ = app.emit("sonido://downloads-updated", &status);
     }
@@ -1553,6 +1652,19 @@ pub fn run() {
             let bg_dir = app_data.join("backgrounds");
             let discord_config_path = app_data.join("discord_rpc.json");
             let accounts = Arc::new(AccountsManager::new(app_data.join("accounts.dat")));
+            let muzo = Arc::new(MuzoManager::new(app_data.join("muzo_config.dat")));
+            set_global_muzo(Arc::clone(&muzo));
+            let muzo_app = app.handle().clone();
+            register_muzo_status_emitter(move |status| {
+                let _ = muzo_app.emit("sonido://muzo-status", &status);
+            });
+            if muzo.status().has_key && muzo.status().enabled {
+                let m = Arc::clone(&muzo);
+                let h = http.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = m.refresh_usage(&h).await;
+                });
+            }
             let discord = Arc::new(DiscordRpcManager::new(discord_config_path));
 
             if let Ok(raw) = std::fs::read_to_string(&eq_config_path) {
@@ -1616,6 +1728,7 @@ pub fn run() {
                 playback_config_path,
                 bg_dir,
                 accounts,
+                muzo,
             });
 
             // Auto-detect display changes & re-assert topmost z-order for all active glow windows.
@@ -1715,6 +1828,10 @@ pub fn run() {
             get_current_lyrics,
             fetch_lyrics,
             prefetch_lyrics,
+            get_muzo_status,
+            set_muzo_config,
+            refresh_muzo_usage,
+            clear_muzo_key,
             get_glow_config,
             set_glow_config,
             get_custom_background,

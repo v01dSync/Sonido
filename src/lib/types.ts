@@ -227,15 +227,31 @@ export interface AppUpdateState {
   error: string | null;
 }
 
+export type PreferredAudioQuality = "highest" | "lossless" | "320k" | "256k" | "128k";
+
 export interface PlaybackConfig {
   gaplessEnabled: boolean;
   crossfadeEnabled: boolean;
   crossfadeSecs: number;
   loudnessNormEnabled: boolean;
   loudnessTargetDb: number;
+  preferredAudioQuality: PreferredAudioQuality;
 }
 
 export interface TrackTransitionEvent {
   track: TrackInfo;
   snapshot: PlaybackSnapshot;
+}
+
+export interface MuzoStatus {
+  enabled: boolean;
+  hasKey: boolean;
+  keyHint: string | null;
+  autoAddMissing: boolean;
+  used: number;
+  limit: number;
+  remaining: number;
+  totalStreams: number;
+  lastCheckedMs: number | null;
+  lastError: string | null;
 }

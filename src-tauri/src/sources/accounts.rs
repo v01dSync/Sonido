@@ -3433,7 +3433,7 @@ mod win_dpapi {
     }
 }
 
-fn dpapi_protect(plain: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn dpapi_protect(plain: &[u8]) -> Option<Vec<u8>> {
     #[cfg(target_os = "windows")]
     {
         win_dpapi::protect(plain)
@@ -3445,7 +3445,7 @@ fn dpapi_protect(plain: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-fn dpapi_unprotect(cipher: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn dpapi_unprotect(cipher: &[u8]) -> Option<Vec<u8>> {
     #[cfg(target_os = "windows")]
     {
         win_dpapi::unprotect(cipher)

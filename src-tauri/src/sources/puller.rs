@@ -272,30 +272,40 @@ pub async fn resolve_audio_stream_for_video(
     client: &reqwest::Client,
     video_id: &str,
 ) -> Result<ResolvedStream, String> {
+    resolve_audio_stream_for_video_with_options(client, video_id, true).await
+}
+
+pub async fn resolve_audio_stream_for_video_with_options(
+    client: &reqwest::Client,
+    video_id: &str,
+    allow_premium: bool,
+) -> Result<ResolvedStream, String> {
     let visitor_data = get_visitor_data(client).await;
     let mut last_err = String::new();
 
     // 0. Authenticated YouTube Music Premium (WEB_REMIX + cookie/SAPISIDHASH + base.js cipher/n bridge -> itag 141 / 256 kbps AAC)
-    if let Some(ytm_auth) = get_ytm_auth_headers() {
-        if has_ytm_cipher_bridge() {
-            match extract_innertube_web_remix(client, video_id, &visitor_data, &ytm_auth).await {
-                Ok((resolved, itag)) => {
-                    let is_premium_stream =
-                        itag == Some(141) || resolved.bitrate_kbps.unwrap_or(0) >= 200;
-                    if is_premium_stream {
-                        if probe_stream_past_1mb(client, &resolved).await {
-                            return Ok(resolved);
+    if allow_premium {
+        if let Some(ytm_auth) = get_ytm_auth_headers() {
+            if has_ytm_cipher_bridge() {
+                match extract_innertube_web_remix(client, video_id, &visitor_data, &ytm_auth).await {
+                    Ok((resolved, itag)) => {
+                        let is_premium_stream =
+                            itag == Some(141) || resolved.bitrate_kbps.unwrap_or(0) >= 200;
+                        if is_premium_stream {
+                            if probe_stream_past_1mb(client, &resolved).await {
+                                return Ok(resolved);
+                            }
+                            last_err = String::from("WEB_REMIX: CDN blocked stream past 1 MiB (403)");
+                        } else {
+                            last_err = format!(
+                                "WEB_REMIX: non-Premium stream ({} kbps, fallback to VisionOS)",
+                                resolved.bitrate_kbps.unwrap_or(0)
+                            );
                         }
-                        last_err = String::from("WEB_REMIX: CDN blocked stream past 1 MiB (403)");
-                    } else {
-                        last_err = format!(
-                            "WEB_REMIX: non-Premium stream ({} kbps, fallback to VisionOS)",
-                            resolved.bitrate_kbps.unwrap_or(0)
-                        );
                     }
-                }
-                Err(e) => {
-                    last_err = format!("WEB_REMIX: {e}");
+                    Err(e) => {
+                        last_err = format!("WEB_REMIX: {e}");
+                    }
                 }
             }
         }
@@ -344,8 +354,16 @@ pub async fn resolve_audio_stream(
     client: &reqwest::Client,
     track: &TrackInfo,
 ) -> Result<ResolvedStream, String> {
+    resolve_audio_stream_with_options(client, track, true).await
+}
+
+pub async fn resolve_audio_stream_with_options(
+    client: &reqwest::Client,
+    track: &TrackInfo,
+    allow_premium: bool,
+) -> Result<ResolvedStream, String> {
     let video_id = resolve_video_id(client, track).await?;
-    let last_err = match resolve_audio_stream_for_video(client, &video_id).await {
+    let last_err = match resolve_audio_stream_for_video_with_options(client, &video_id, allow_premium).await {
         Ok(resolved) => return Ok(resolved),
         Err(e) => e,
     };

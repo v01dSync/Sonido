@@ -52,7 +52,7 @@ struct LastWaveLine {
     end: Option<u64>,
     #[serde(default)]
     text: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "syllables")]
     words: Vec<LastWaveWord>,
 }
 
@@ -281,6 +281,13 @@ pub async fn resolve_lyrics_for_track(
             "lyricsplus" => fetch_lyricsplus_lyrics(client, track).await,
             "netease" => fetch_netease_lyrics(client, track).await,
             "lrclib" => fetch_lrclib_lyrics(client, track).await,
+            "muzo" => {
+                if let Some(muzo) = crate::sources::muzo::global_muzo() {
+                    muzo.fetch_lyrics(client, track).await
+                } else {
+                    None
+                }
+            }
             "ytm" => match track.source_id.as_deref() {
                 Some(video_id) => fetch_ytm_lyrics(client, track, video_id).await,
                 None => None,
@@ -291,7 +298,23 @@ pub async fn resolve_lyrics_for_track(
             if lyrics_need_transliteration(&found) {
                 populate_lyrics_transliteration(client, &mut found).await;
             }
+            if selected == "muzo" {
+                cache.save_cached(track, &found);
+            }
             return found;
+        }
+        // If Muzo is out of credits or misses, fall back seamlessly to free auto providers
+        if selected == "muzo" {
+            let mut auto_track = track.clone();
+            auto_track.id = track.id.clone();
+            return Box::pin(resolve_lyrics_for_track(
+                client,
+                cache,
+                &auto_track,
+                force_refresh,
+                Some("auto"),
+            ))
+            .await;
         }
         let label = match selected.as_str() {
             "betterlyrics" => "BetterLyrics (Apple TTML)",
@@ -299,6 +322,7 @@ pub async fn resolve_lyrics_for_track(
             "lyricsplus" => "LyricsPlus",
             "netease" => "NetEase",
             "lrclib" => "LRCLIB",
+            "muzo" => "Muzo",
             "ytm" => "YouTube Music",
             _ => "Selected Provider",
         };
@@ -382,16 +406,18 @@ pub async fn resolve_lyrics_for_track(
         candidates.push(l);
     }
 
-    // Prefer true word-sync > LastWave/LRCLIB line-sync > NetEase/LyricsPlus line-sync > plain
+    // Prefer syllable-sync > word-sync > line-sync > plain
     if let Some(mut best) = candidates.into_iter().max_by_key(|c| {
         let provider_bias = if c.source.contains("Local") || c.source.contains("Embedded") {
-            40
+            45
+        } else if c.source.contains("Syllable") && c.sync_mode == "word" {
+            42
         } else if c.source.contains("Apple") && c.sync_mode == "word" {
-            35
+            38
         } else if c.source.contains("BetterLyrics") && c.sync_mode == "word" {
-            34
+            36
         } else if c.source.contains("LastWave") && c.sync_mode == "word" {
-            33
+            34
         } else if c.source.contains("WordSync") && c.sync_mode == "word" {
             32
         } else if c.source.contains("NetEase") && c.sync_mode == "word" {
@@ -1076,7 +1102,11 @@ fn parse_lastwave_resp(
 
     parsed_lines.sort_by_key(|l| l.start_ms);
 
-    let is_word = any_word_synced || sync_kind == "word";
+    let is_syllable_kind = matches!(
+        sync_kind.as_str(),
+        "syllable" | "syllables" | "char"
+    );
+    let is_word = any_word_synced || sync_kind == "word" || is_syllable_kind;
     let mode = if any_word_synced {
         "word"
     } else if is_word || sync_kind == "line" || parsed_lines.iter().any(|l| l.start_ms > 0) {
@@ -1085,6 +1115,7 @@ fn parse_lastwave_resp(
         "plain"
     };
     let source_label = match mode {
+        "word" if is_syllable_kind => "LastWave (Syllable Sync)",
         "word" => "LastWave (Word Sync)",
         "line" => "LastWave (Line)",
         _ => "LastWave (Plain)",
