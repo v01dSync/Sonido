@@ -14,6 +14,7 @@
   import CinemaStage, { type CinemaTheme } from "./lib/components/CinemaStage.svelte";
   import {
     clearAudioCache,
+    clearCustomBackground,
     connectSpotifyAccount,
     connectSpotifyCookie,
     connectYtmCookies,
@@ -26,6 +27,7 @@
     getAutoplayRecommendations,
     getCurrentLyrics,
     getCurrentPalette,
+    getCustomBackground,
     getDiscordRpcStatus,
     getDownloadedTracks,
     getEqState,
@@ -40,6 +42,7 @@
     openSpotifyLoginWindow,
     openYtmLoginWindow,
     pickAndImportAutoeqFile,
+    pickAndSaveCustomBackground,
     pickAudioFiles,
     pickAudioFolder,
     playTrack,
@@ -91,6 +94,7 @@
     AudioDeviceInfo,
     AudioFrame,
     ColorPalette,
+    CustomBackgroundInfo,
     DiscordRpcConfig,
     DiscordRpcStatus,
     DownloadedTrackItem,
@@ -116,17 +120,20 @@
   const storedShuffle = typeof localStorage !== "undefined" ? localStorage.getItem("sonido_shuffle_enabled") : null;
   const storedRepeat = typeof localStorage !== "undefined" ? localStorage.getItem("sonido_repeat_mode") : null;
   const storedAutoQueue = typeof localStorage !== "undefined" ? localStorage.getItem("sonido_auto_queue_enabled") : null;
-  const storedCustomBg = typeof localStorage !== "undefined" ? localStorage.getItem("sonido_custom_bg") : null;
   const storedBgBlurEnabled = typeof localStorage !== "undefined" ? localStorage.getItem("sonido_bg_blur_enabled") : null;
   const storedBgBlurPct = typeof localStorage !== "undefined" ? localStorage.getItem("sonido_bg_blur_percent") : null;
   const parsedBlurPct = storedBgBlurPct !== null ? Number(storedBgBlurPct) : NaN;
 
   let themeMode = $state<"dark" | "light">(storedTheme === "light" ? "light" : "dark");
   let lowEndMode = $state<boolean>(storedLowEnd === "true");
-  let customBgUrl = $state<string | null>(storedCustomBg || null);
+  let customBg = $state<CustomBackgroundInfo | null>(null);
+  let bgVideoEl = $state<HTMLVideoElement | null>(null);
+  const DEFAULT_ALBUM_BG_BLUR_PCT = 32;
   let bgBlurEnabled = $state<boolean>(storedBgBlurEnabled !== null ? storedBgBlurEnabled === "true" : true);
   let bgBlurPercent = $state<number>(
-    Number.isFinite(parsedBlurPct) ? Math.min(100, Math.max(0, Math.round(parsedBlurPct))) : 80,
+    Number.isFinite(parsedBlurPct)
+      ? Math.min(100, Math.max(0, Math.round(parsedBlurPct)))
+      : DEFAULT_ALBUM_BG_BLUR_PCT,
   );
   let sidebarExpanded = $state<boolean>(storedSidebar === "true");
   let shuffleEnabled = $state<boolean>(storedShuffle === "true");
@@ -197,6 +204,7 @@
     customColor1: "#ff3b30",
     customColor2: "#ff9500",
     reactMode: "pulse",
+    monitorMode: "app",
     monitorIndex: 0,
   });
   let lyricsConfig = $state<LyricsConfig>({
@@ -352,14 +360,12 @@
   });
 
   $effect(() => {
-    try {
-      if (customBgUrl) {
-        localStorage.setItem("sonido_custom_bg", customBgUrl);
-      } else {
-        localStorage.removeItem("sonido_custom_bg");
-      }
-    } catch {
-      errorMsg = "Background image is too large to save permanently. Try a smaller image.";
+    const video = bgVideoEl;
+    if (!video) return;
+    if (uiVisible && uiFocused) {
+      video.play().catch(() => {});
+    } else {
+      video.pause();
     }
   });
 
@@ -376,11 +382,26 @@
     bgBlurEnabled ? Math.round((Math.min(100, Math.max(0, bgBlurPercent)) / 100) * 90) : 0,
   );
 
-  function handleSetCustomBg(dataUrl: string | null) {
-    customBgUrl = dataUrl;
-    if (dataUrl) {
-      bgBlurEnabled = false;
-      bgBlurPercent = 0;
+  async function handlePickCustomBg(): Promise<void> {
+    const saved = await pickAndSaveCustomBackground();
+    if (!saved) return;
+    customBg = saved;
+    bgBlurEnabled = false;
+    bgBlurPercent = 0;
+  }
+
+  async function handleClearCustomBg(): Promise<void> {
+    await clearCustomBackground();
+    customBg = null;
+    bgBlurEnabled = true;
+    bgBlurPercent = DEFAULT_ALBUM_BG_BLUR_PCT;
+  }
+
+  async function refreshMonitors() {
+    try {
+      monitors = await getMonitors();
+    } catch {
+      // ignore transient error
     }
   }
 
@@ -812,6 +833,36 @@
     }
   }
 
+  let isRefreshingSelectedPlaylist = false;
+  async function refreshSelectedPlaylistQuietly() {
+    const pl = selectedPlaylist;
+    if (!pl || isLoadingPlaylist || isRefreshingSelectedPlaylist) return;
+    isRefreshingSelectedPlaylist = true;
+    try {
+      const fresh = await getPlaylistTracks(pl.provider, pl.id);
+      if (selectedPlaylist?.id !== pl.id || selectedPlaylist?.provider !== pl.provider) return;
+      const changed =
+        fresh.length !== playlistTracks.length ||
+        fresh.some((t, i) => t.id !== playlistTracks[i]?.id);
+      if (changed) {
+        playlistTracks = fresh;
+        selectedPlaylist = { ...selectedPlaylist, trackCount: fresh.length };
+        accountsLibrary = {
+          ...accountsLibrary,
+          playlists: accountsLibrary.playlists.map((item) =>
+            item.provider === pl.provider && item.id === pl.id
+              ? { ...item, trackCount: fresh.length }
+              : item,
+          ),
+        };
+      }
+    } catch {
+      // keep existing visible tracks on transient network errors
+    } finally {
+      isRefreshingSelectedPlaylist = false;
+    }
+  }
+
   async function handleOpenSyncedPlaylist(pl: PlaylistSummary) {
     librarySourceTab = pl.provider;
     activeTab = "queue";
@@ -820,7 +871,17 @@
     isLoadingPlaylist = true;
     errorMsg = null;
     try {
-      playlistTracks = await getPlaylistTracks(pl.provider, pl.id);
+      const loaded = await getPlaylistTracks(pl.provider, pl.id);
+      playlistTracks = loaded;
+      selectedPlaylist = { ...pl, trackCount: loaded.length };
+      accountsLibrary = {
+        ...accountsLibrary,
+        playlists: accountsLibrary.playlists.map((item) =>
+          item.provider === pl.provider && item.id === pl.id
+            ? { ...item, trackCount: loaded.length }
+            : item,
+        ),
+      };
     } catch (e) {
       errorMsg = String(e);
     } finally {
@@ -1542,6 +1603,14 @@
     getMonitors().then((list) => {
       if (!disposed) monitors = list;
     }).catch(() => {});
+    try {
+      localStorage.removeItem("sonido_custom_bg");
+    } catch {
+      // ignore storage errors
+    }
+    getCustomBackground().then((bg) => {
+      if (!disposed) customBg = bg;
+    }).catch(() => {});
     getCurrentPalette().then((p) => {
       if (!disposed) palette = p;
     }).catch(() => {});
@@ -1578,6 +1647,9 @@
     });
     const unlistenLyricsCfgPromise = listen<LyricsConfig>("sonido://lyrics-config", (event) => {
       lyricsConfig = event.payload;
+    });
+    const unlistenMonitorsPromise = listen<MonitorInfo[]>("sonido://monitors-updated", (event) => {
+      monitors = event.payload;
     });
 
     let pollTick = 0;
@@ -1630,6 +1702,14 @@
       }
       if (!inBackground && pollTick % 6 === 0 && activeTab === "settings") {
         refreshDiscordRpcStatus();
+      }
+      if (
+        !inBackground &&
+        pollTick % 30 === 0 &&
+        activeTab === "queue" &&
+        selectedPlaylist?.provider === "spotify"
+      ) {
+        void refreshSelectedPlaylistQuietly();
       }
       if (snap.endedCount > lastEndedCount) {
         lastEndedCount = snap.endedCount;
@@ -1730,6 +1810,9 @@
         lastFramePerf = performance.now();
         lyricsRafId = requestAnimationFrame(tickLyricsClock);
       }
+      if (visible && focused && selectedPlaylist?.provider === "spotify") {
+        void refreshSelectedPlaylistQuietly();
+      }
       if (!visible || !focused) {
         subBass = 0;
         bass = 0;
@@ -1761,6 +1844,7 @@
       unlistenPalettePromise.then((u) => u());
       unlistenLyricsPromise.then((u) => u());
       unlistenLyricsCfgPromise.then((u) => u());
+      unlistenMonitorsPromise.then((u) => u());
       unlistenAccountsPromise.then((u) => u());
       unlistenDownloadsPromise.then((u) => u());
       disposeCipherBridge();
@@ -1823,11 +1907,32 @@
   class:hide-dock={activeTab === "stage"}
   style={`--art-1: ${palette.hexes[0] ?? "#f5f5f7"}; --art-2: ${palette.hexes[1] ?? "#d1d1d6"}`}
 >
-  {#if (!lowEndMode || customBgUrl) && uiVisible && uiFocused}
+  {#if customBg?.mediaType === "video"}
+    <video
+      bind:this={bgVideoEl}
+      class="ambient-backdrop custom-bg custom-bg-media"
+      src={customBg.url}
+      autoplay
+      loop
+      muted
+      playsinline
+      disablepictureinpicture
+      style={`filter: ${effectiveBgBlurPx > 0 ? `blur(${effectiveBgBlurPx}px) saturate(112%)` : "none"}; inset: ${effectiveBgBlurPx > 0 ? "-12%" : "0"}; transform: translate3d(0, 0, 0) scale(${effectiveBgBlurPx > 0 ? 1.08 : 1});`}
+      aria-hidden="true"
+    ></video>
+  {:else if customBg?.mediaType === "image" && uiVisible && uiFocused}
+    <img
+      class="ambient-backdrop custom-bg custom-bg-media"
+      src={customBg.url}
+      alt=""
+      decoding="async"
+      style={`filter: ${effectiveBgBlurPx > 0 ? `blur(${effectiveBgBlurPx}px) saturate(112%)` : "none"}; inset: ${effectiveBgBlurPx > 0 ? "-12%" : "0"}; transform: translate3d(0, 0, 0) scale(${effectiveBgBlurPx > 0 ? 1.08 : 1});`}
+      aria-hidden="true"
+    />
+  {:else if !lowEndMode && uiVisible && uiFocused}
     <div
       class="ambient-backdrop"
-      class:custom-bg={Boolean(customBgUrl)}
-      style={`background-image: url('${customBgUrl || coverFor(currentTrack) || sonidoLogo}'); filter: ${effectiveBgBlurPx > 0 ? `blur(${effectiveBgBlurPx}px) saturate(115%)` : "none"}; inset: ${effectiveBgBlurPx > 0 ? "-12%" : "0"}; transform: translate3d(0, 0, 0) scale(${effectiveBgBlurPx > 0 ? 1.08 : 1});`}
+      style={`background-image: url('${coverFor(currentTrack) || sonidoLogo}'); filter: ${effectiveBgBlurPx > 0 ? `blur(${effectiveBgBlurPx}px) saturate(115%)` : "none"}; inset: ${effectiveBgBlurPx > 0 ? "-12%" : "0"}; transform: translate3d(0, 0, 0) scale(${effectiveBgBlurPx > 0 ? 1.08 : 1});`}
       aria-hidden="true"
     ></div>
   {/if}
@@ -1963,16 +2068,29 @@
               <input class="slider" type="range" min="0.05" max="1.0" step="0.02" value={glowConfig.blur} oninput={(e) => updateGlow({ blur: Number((e.target as HTMLInputElement).value) })} />
             </label>
 
-            {#if monitors.length > 1}
-              <label class="pop-field">
-                <span>Display</span>
-                <select class="monitor-select" value={glowConfig.monitorIndex} onchange={(e) => updateGlow({ monitorIndex: Number((e.target as HTMLSelectElement).value) })}>
+            <label class="pop-field">
+              <span>Display ({monitors.length} detected)</span>
+              <select
+                class="monitor-select"
+                value={glowConfig.monitorMode}
+                onchange={(e) => updateGlow({ monitorMode: (e.target as HTMLSelectElement).value as "app" | "all" | "monitor" })}
+              >
+                <option value="app">Follow App Window</option>
+                <option value="all">All Monitors ({monitors.length})</option>
+                <option value="monitor">Specific Monitor</option>
+              </select>
+              {#if glowConfig.monitorMode === "monitor"}
+                <select
+                  class="monitor-select"
+                  value={glowConfig.monitorIndex}
+                  onchange={(e) => updateGlow({ monitorIndex: Number((e.target as HTMLSelectElement).value) })}
+                >
                   {#each monitors as m (m.index)}
                     <option value={m.index}>{m.name}</option>
                   {/each}
                 </select>
-              </label>
-            {/if}
+              {/if}
+            </label>
           </div>
         {/if}
       </div>
@@ -2543,6 +2661,7 @@
             selectedPlaylist = null;
             playlistTracks = [];
           }}
+          onRefreshPlaylist={() => void refreshSelectedPlaylistQuietly()}
           onPlayPlaylistTracks={handlePlayPlaylistTracks}
           onQueuePlaylistTracks={handleQueuePlaylistTracks}
           onDownloadTrack={handleDownloadTrack}
@@ -2702,9 +2821,11 @@
         <SettingsView
           {themeMode}
           {lowEndMode}
-          {customBgUrl}
+          {customBg}
           {bgBlurEnabled}
           {bgBlurPercent}
+          {glowConfig}
+          {monitors}
           {audioDevices}
           {preferredDevice}
           {resolverStatus}
@@ -2716,9 +2837,12 @@
           {isConnectingSpotify}
           onSetTheme={(m) => (themeMode = m)}
           onSetLowEnd={(v) => (lowEndMode = v)}
-          onSetCustomBg={handleSetCustomBg}
+          onPickCustomBg={handlePickCustomBg}
+          onClearCustomBg={handleClearCustomBg}
           onSetBgBlurEnabled={(v) => (bgBlurEnabled = v)}
           onSetBgBlurPercent={(v) => (bgBlurPercent = Math.min(100, Math.max(0, Math.round(v))))}
+          onUpdateGlowConfig={updateGlow}
+          onRefreshMonitors={refreshMonitors}
           onSelectAudioDevice={selectAudioDevice}
           onRefreshDevices={refreshAudioDevices}
           onClearCache={handleClearCache}
@@ -2981,6 +3105,13 @@
 
   .ambient-backdrop.custom-bg {
     opacity: 0.72;
+  }
+
+  .custom-bg-media {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    border: none;
   }
 
   :global(:root[data-theme="light"]) .ambient-backdrop {

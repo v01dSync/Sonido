@@ -1,5 +1,7 @@
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, Position, Size, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, Monitor, Position, Size, WebviewUrl, WebviewWindowBuilder};
 
 fn default_blur() -> f32 {
     0.42
@@ -17,6 +19,10 @@ fn default_color_2() -> String {
     String::from("#ff9500")
 }
 
+fn default_monitor_mode() -> String {
+    String::from("app")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GlowConfig {
@@ -32,6 +38,8 @@ pub struct GlowConfig {
     #[serde(default = "default_color_2")]
     pub custom_color_2: String,
     pub react_mode: String, // "pulse" | "spectrum" | "breathe" | "orbit"
+    #[serde(default = "default_monitor_mode")]
+    pub monitor_mode: String, // "app" | "all" | "monitor"
     pub monitor_index: usize,
 }
 
@@ -46,6 +54,7 @@ impl Default for GlowConfig {
             custom_color_1: default_color_1(),
             custom_color_2: default_color_2(),
             react_mode: String::from("pulse"),
+            monitor_mode: default_monitor_mode(),
             monitor_index: 0,
         }
     }
@@ -61,7 +70,44 @@ pub struct MonitorInfo {
     pub is_primary: bool,
 }
 
-pub const GLOW_WINDOW_LABEL: &str = "glow-overlay";
+pub const GLOW_WINDOW_LABEL_PREFIX: &str = "glow-overlay-";
+pub const LEGACY_GLOW_WINDOW_LABEL: &str = "glow-overlay";
+
+pub fn glow_label_for_monitor(index: usize) -> String {
+    format!("{GLOW_WINDOW_LABEL_PREFIX}{index}")
+}
+
+fn glow_title_for_label(label: &str) -> String {
+    if let Some(idx_s) = label.strip_prefix(GLOW_WINDOW_LABEL_PREFIX) {
+        if let Ok(idx) = idx_s.parse::<usize>() {
+            return format!("Sonido Edge Glow #{}", idx + 1);
+        }
+    }
+    String::from("Sonido Edge Glow")
+}
+
+pub fn active_glow_labels(app: &AppHandle) -> Vec<String> {
+    app.webview_windows()
+        .keys()
+        .filter(|label| {
+            label.as_str() == LEGACY_GLOW_WINDOW_LABEL
+                || label.starts_with(GLOW_WINDOW_LABEL_PREFIX)
+        })
+        .cloned()
+        .collect()
+}
+
+pub fn has_active_glow_window(app: &AppHandle) -> bool {
+    !active_glow_labels(app).is_empty()
+}
+
+pub fn close_all_glow_windows(app: &AppHandle) {
+    for label in active_glow_labels(app) {
+        if let Some(win) = app.get_webview_window(&label) {
+            let _ = win.close();
+        }
+    }
+}
 
 pub fn list_monitors(app: &AppHandle) -> Vec<MonitorInfo> {
     let primary_name = app
@@ -104,79 +150,160 @@ pub fn list_monitors(app: &AppHandle) -> Vec<MonitorInfo> {
         .collect()
 }
 
-pub fn apply_glow_window(app: &AppHandle, config: &GlowConfig) -> Result<(), String> {
+fn find_monitor_containing_main(app: &AppHandle, monitors: &[Monitor]) -> Option<usize> {
+    let main = app.get_webview_window("main")?;
+
+    // Prefer exact center-point containment using outer physical coordinates.
+    if let (Ok(pos), Ok(size)) = (main.outer_position(), main.outer_size()) {
+        let cx = pos.x + (size.width as i32 / 2);
+        let cy = pos.y + (size.height as i32 / 2);
+        for (idx, m) in monitors.iter().enumerate() {
+            let mp = m.position();
+            let ms = m.size();
+            let in_x = cx >= mp.x && cx < mp.x + ms.width as i32;
+            let in_y = cy >= mp.y && cy < mp.y + ms.height as i32;
+            if in_x && in_y {
+                return Some(idx);
+            }
+        }
+    }
+
+    // Fallback: ask Tauri for main window's current_monitor and match by name + position.
+    if let Ok(Some(cur)) = main.current_monitor() {
+        let cur_name = cur.name().map(|n| n.to_string());
+        let cur_pos = *cur.position();
+        for (idx, m) in monitors.iter().enumerate() {
+            if m.name().map(|n| n.to_string()) == cur_name && *m.position() == cur_pos {
+                return Some(idx);
+            }
+        }
+        for (idx, m) in monitors.iter().enumerate() {
+            if *m.position() == cur_pos {
+                return Some(idx);
+            }
+        }
+    }
+
+    None
+}
+
+pub fn resolve_target_monitor_indices(app: &AppHandle, config: &GlowConfig) -> Vec<usize> {
     if !config.enabled {
-        if let Some(existing) = app.get_webview_window(GLOW_WINDOW_LABEL) {
-            let _ = existing.close();
-        }
-        return Ok(());
+        return Vec::new();
+    }
+    let Ok(monitors) = app.available_monitors() else {
+        return Vec::new();
+    };
+    if monitors.is_empty() {
+        return Vec::new();
     }
 
+    match config.monitor_mode.as_str() {
+        "all" => (0..monitors.len()).collect(),
+        "app" => {
+            let idx = find_monitor_containing_main(app, &monitors).unwrap_or(0);
+            vec![idx.min(monitors.len() - 1)]
+        }
+        _ => {
+            let idx = if config.monitor_index < monitors.len() {
+                config.monitor_index
+            } else {
+                0
+            };
+            vec![idx]
+        }
+    }
+}
+
+/// Synchronizes glow overlay windows to match `config` (`"app"`, `"all"`, or `"monitor"`).
+/// Returns the active glow window labels so callers can prune stale audio-frame channels.
+pub fn apply_glow_window(app: &AppHandle, config: &GlowConfig) -> Result<Vec<String>, String> {
     let monitors = app.available_monitors().map_err(|e| e.to_string())?;
-    let target_monitor = monitors
-        .get(config.monitor_index)
-        .cloned()
-        .or_else(|| app.primary_monitor().ok().flatten())
-        .ok_or_else(|| String::from("No monitor available for glow overlay"))?;
+    let target_indices = resolve_target_monitor_indices(app, config);
+    let desired_labels: HashSet<String> = target_indices
+        .iter()
+        .map(|&idx| glow_label_for_monitor(idx))
+        .collect();
 
-    let pos = *target_monitor.position();
-    let full_size = *target_monitor.size();
-    let scale = target_monitor.scale_factor();
-    // 1px shorter than full monitor height prevents Windows 11 DWM from promoting
-    // the transparent overlay into an opaque fullscreen-optimized swapchain.
-    let overlay_size = tauri::PhysicalSize::new(
-        full_size.width,
-        full_size.height.saturating_sub(1),
-    );
-    let logical_w = (overlay_size.width as f64 / scale).max(320.0);
-    let logical_h = (overlay_size.height as f64 / scale).max(240.0);
-    let logical_x = pos.x as f64 / scale;
-    let logical_y = pos.y as f64 / scale;
-
-    if let Some(existing) = app.get_webview_window(GLOW_WINDOW_LABEL) {
-        let same_pos = existing.outer_position().ok().map(|p| p == pos).unwrap_or(false);
-        let same_size = existing
-            .outer_size()
-            .ok()
-            .map(|s| s == overlay_size)
-            .unwrap_or(false);
-        if !same_pos {
-            let _ = existing.set_position(Position::Physical(pos));
+    for existing_label in active_glow_labels(app) {
+        if !desired_labels.contains(&existing_label) {
+            if let Some(win) = app.get_webview_window(&existing_label) {
+                let _ = win.close();
+            }
         }
-        if !same_size {
-            let _ = existing.set_size(Size::Physical(overlay_size));
-        }
-        let _ = app.emit_to(GLOW_WINDOW_LABEL, "sonido://glow-config", config);
-        reassert_glow_topmost(app);
-        return Ok(());
     }
 
-    let win = WebviewWindowBuilder::new(
-        app,
-        GLOW_WINDOW_LABEL,
-        WebviewUrl::App("glow.html".into()),
-    )
-    .title("Sonido Edge Glow")
-    .transparent(true)
-    .decorations(false)
-    .always_on_top(true)
-    .skip_taskbar(true)
-    .shadow(false)
-    .resizable(false)
-    .focused(false)
-    .position(logical_x, logical_y)
-    .inner_size(logical_w, logical_h)
-    .build()
-    .map_err(|e| format!("Failed creating glow overlay window: {e}"))?;
+    let mut active_labels = Vec::with_capacity(target_indices.len());
+    for idx in target_indices {
+        let Some(target_monitor) = monitors.get(idx) else {
+            continue;
+        };
+        let label = glow_label_for_monitor(idx);
+        let title = glow_title_for_label(&label);
 
-    let _ = win.set_position(Position::Physical(pos));
-    let _ = win.set_size(Size::Physical(overlay_size));
-    let _ = win.set_ignore_cursor_events(true);
-    let _ = win.set_always_on_top(true);
-    let _ = win.show();
-    reassert_glow_topmost(app);
+        let pos = *target_monitor.position();
+        let full_size = *target_monitor.size();
+        let scale = target_monitor.scale_factor();
+        // 1px shorter than full monitor height prevents Windows 11 DWM from promoting
+        // the transparent overlay into an opaque fullscreen-optimized swapchain.
+        let overlay_size = tauri::PhysicalSize::new(
+            full_size.width,
+            full_size.height.saturating_sub(1),
+        );
+        let logical_w = (overlay_size.width as f64 / scale).max(320.0);
+        let logical_h = (overlay_size.height as f64 / scale).max(240.0);
+        let logical_x = pos.x as f64 / scale;
+        let logical_y = pos.y as f64 / scale;
 
-    Ok(())
+        if let Some(existing) = app.get_webview_window(&label) {
+            let same_pos = existing.outer_position().ok().map(|p| p == pos).unwrap_or(false);
+            let same_size = existing
+                .outer_size()
+                .ok()
+                .map(|s| s == overlay_size)
+                .unwrap_or(false);
+            if !same_pos {
+                let _ = existing.set_position(Position::Physical(pos));
+            }
+            if !same_size {
+                let _ = existing.set_size(Size::Physical(overlay_size));
+            }
+            let _ = app.emit_to(label.as_str(), "sonido://glow-config", config);
+            active_labels.push(label);
+            continue;
+        }
+
+        let win = WebviewWindowBuilder::new(
+            app,
+            label.as_str(),
+            WebviewUrl::App("glow.html".into()),
+        )
+        .title(&title)
+        .transparent(true)
+        .decorations(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .shadow(false)
+        .resizable(false)
+        .focused(false)
+        .position(logical_x, logical_y)
+        .inner_size(logical_w, logical_h)
+        .build()
+        .map_err(|e| format!("Failed creating glow overlay window ({label}): {e}"))?;
+
+        let _ = win.set_position(Position::Physical(pos));
+        let _ = win.set_size(Size::Physical(overlay_size));
+        let _ = win.set_ignore_cursor_events(true);
+        let _ = win.set_always_on_top(true);
+        let _ = win.show();
+        active_labels.push(label);
+    }
+
+    if !active_labels.is_empty() {
+        reassert_glow_topmost(app);
+    }
+
+    Ok(active_labels)
 }
 
 #[cfg(target_os = "windows")]
@@ -296,25 +423,32 @@ mod win_zorder {
     }
 }
 
-/// Re-asserts topmost + click-through flags on an active glow window on the UI
-/// thread so clicking the Windows Start button or taskbar never hides the bottom glow.
+/// Re-asserts topmost + click-through flags on all active glow windows on the UI
+/// thread so clicking the Windows Start button or taskbar never hides any edge glow.
 pub fn reassert_glow_topmost(app: &AppHandle) {
-    if app.get_webview_window(GLOW_WINDOW_LABEL).is_none() {
+    let labels = active_glow_labels(app);
+    if labels.is_empty() {
         return;
     }
     let app_handle = app.clone();
     let _ = app.run_on_main_thread(move || {
-        let Some(win) = app_handle.get_webview_window(GLOW_WINDOW_LABEL) else {
-            return;
-        };
-        #[cfg(target_os = "windows")]
-        let promoted = win_zorder::ensure_above_taskbar("Sonido Edge Glow");
-        #[cfg(not(target_os = "windows"))]
-        let promoted = false;
+        for label in labels {
+            let Some(win) = app_handle.get_webview_window(&label) else {
+                continue;
+            };
+            let title = glow_title_for_label(&label);
+            #[cfg(target_os = "windows")]
+            let promoted = win_zorder::ensure_above_taskbar(&title);
+            #[cfg(not(target_os = "windows"))]
+            let promoted = {
+                let _ = title;
+                false
+            };
 
-        if promoted {
-            let _ = win.set_always_on_top(true);
-            let _ = win.set_ignore_cursor_events(true);
+            if promoted {
+                let _ = win.set_always_on_top(true);
+                let _ = win.set_ignore_cursor_events(true);
+            }
         }
     });
 }

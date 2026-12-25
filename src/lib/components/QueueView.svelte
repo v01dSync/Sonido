@@ -30,6 +30,7 @@
     onSelectSourceTab: (tab: "queue" | "ytm" | "spotify" | "downloaded") => void;
     onOpenPlaylist: (pl: PlaylistSummary) => void;
     onClosePlaylist: () => void;
+    onRefreshPlaylist?: () => void;
     onPlayPlaylistTracks: (tracks: TrackInfo[], shuffle?: boolean) => void;
     onQueuePlaylistTracks: (tracks: TrackInfo[]) => void;
     onDownloadTrack: (track: TrackInfo) => Promise<void>;
@@ -70,6 +71,7 @@
     onSelectSourceTab,
     onOpenPlaylist,
     onClosePlaylist,
+    onRefreshPlaylist,
     onPlayPlaylistTracks,
     onQueuePlaylistTracks,
     onDownloadTrack,
@@ -482,6 +484,17 @@
           <span>{playlistTracks.length} tracks</span>
         </div>
         <div class="playlist-detail-actions">
+          {#if onRefreshPlaylist}
+            <button
+              type="button"
+              class="glass-outline-btn"
+              disabled={isLoadingPlaylist}
+              onclick={onRefreshPlaylist}
+              title="Refresh playlist tracks"
+            >
+              ↻ Sync
+            </button>
+          {/if}
           <button
             type="button"
             class="glass-play-btn"

@@ -439,21 +439,12 @@ impl AccountsManager {
             }
         }
 
-        // Import any playlists discovered from the logged-in Spotify WebView sidebar/Pathfinder
+        // Import/refresh playlists discovered from the logged-in Spotify WebView sidebar/Pathfinder
         if !discovered_playlists.is_empty() {
-            let existing_ids: HashSet<String> = {
-                let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                guard
-                    .stored
-                    .imported_spotify_playlists
-                    .iter()
-                    .map(|p| p.id.clone())
-                    .collect()
-            };
             let to_fetch: Vec<DiscoveredSpotifyPlaylist> = discovered_playlists
                 .into_iter()
-                .filter(|p| !p.id.is_empty() && !existing_ids.contains(&p.id))
-                .take(25)
+                .filter(|p| !p.id.is_empty())
+                .take(100)
                 .collect();
 
             if !to_fetch.is_empty() {
@@ -594,16 +585,101 @@ impl AccountsManager {
             )
         };
 
-        // Backfill real per-track artwork for any previously imported playlist tracks
-        let mut backfilled_any = false;
-        for imp in &mut imported_sp {
-            if needs_artwork_backfill(imp.cover_url.as_deref(), &imp.tracks) {
-                if enrich_spotify_tracks_artwork(client, imp.cover_url.as_deref(), &mut imp.tracks).await > 0 {
-                    backfilled_any = true;
+        // Live-refresh imported Spotify playlists/albums so newly added songs appear on sync
+        // (prefers full paginated Spotify API when connected, falls back to embed HTML).
+        let mut refreshed_any = false;
+        let cooldown_active = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            now_ms() < guard.spotify_rate_limited_until_ms
+        };
+        let mut sp_for_refresh = sp_opt.clone();
+        if let Some(ref mut sp_sess) = sp_for_refresh {
+            if !cooldown_active {
+                if let Ok(true) = ensure_fresh_spotify(client, sp_sess, &sp_client_id).await {
+                    let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.stored.spotify = Some(sp_sess.clone());
+                    let _ = save_stored_accounts(&self.store_path, &guard.stored);
                 }
             }
         }
-        if backfilled_any {
+        for imp in &mut imported_sp {
+            let mut live_tracks: Option<Vec<TrackInfo>> = None;
+            if let Some(ref sp_sess) = sp_for_refresh {
+                if !cooldown_active && imp.kind == "playlist" {
+                    if let Ok(t) = fetch_spotify_playlist_tracks(client, sp_sess, &imp.id).await {
+                        if !t.is_empty() {
+                            live_tracks = Some(t);
+                        }
+                    }
+                }
+            }
+            if live_tracks.is_none() {
+                let embed_url = format!("https://open.spotify.com/embed/{}/{}", imp.kind, imp.id);
+                if let Ok(resp) = client
+                    .get(&embed_url)
+                    .header("User-Agent", BROWSER_UA)
+                    .timeout(Duration::from_secs(12))
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(html) = resp.text().await {
+                            if let Ok(mut parsed) =
+                                parse_spotify_embed_html(&imp.kind, &imp.id, &html)
+                            {
+                                // Preserve already-fetched per-track covers to avoid redundant oEmbed calls
+                                let cached_covers: std::collections::HashMap<String, String> = imp
+                                    .tracks
+                                    .iter()
+                                    .filter_map(|t| {
+                                        if !is_placeholder_or_collage_cover(
+                                            t.cover_url.as_deref(),
+                                            imp.cover_url.as_deref(),
+                                        ) {
+                                            Some((t.id.clone(), t.cover_url.clone()?))
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .collect();
+                                for tr in &mut parsed.tracks {
+                                    if let Some(c) = cached_covers.get(&tr.id) {
+                                        tr.cover_url = Some(c.clone());
+                                    }
+                                }
+                                if !parsed.tracks.is_empty()
+                                    && parsed.tracks.len() >= imp.tracks.len().min(100)
+                                {
+                                    if parsed.cover_url.is_some() {
+                                        imp.cover_url = parsed.cover_url;
+                                    }
+                                    live_tracks = Some(parsed.tracks);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(new_tracks) = live_tracks {
+                let changed = new_tracks.len() != imp.tracks.len()
+                    || new_tracks
+                        .iter()
+                        .zip(imp.tracks.iter())
+                        .any(|(a, b)| a.id != b.id);
+                if changed {
+                    imp.tracks = new_tracks;
+                    refreshed_any = true;
+                }
+            }
+            if needs_artwork_backfill(imp.cover_url.as_deref(), &imp.tracks)
+                && enrich_spotify_tracks_artwork(client, imp.cover_url.as_deref(), &mut imp.tracks)
+                    .await
+                    > 0
+            {
+                refreshed_any = true;
+            }
+        }
+        if refreshed_any {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.stored.imported_spotify_playlists = imported_sp.clone();
             let _ = save_stored_accounts(&self.store_path, &guard.stored);
@@ -921,21 +997,117 @@ impl AccountsManager {
         match provider {
             "spotify" => {
                 if let Some(raw_id) = playlist_id.strip_prefix("imported:") {
-                    let imp_opt = {
+                    let (imp_opt, sp_opt, cid) = {
                         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        guard
-                            .stored
-                            .imported_spotify_playlists
-                            .iter()
-                            .find(|p| p.id == raw_id)
-                            .cloned()
+                        (
+                            guard
+                                .stored
+                                .imported_spotify_playlists
+                                .iter()
+                                .find(|p| p.id == raw_id)
+                                .cloned(),
+                            guard.stored.spotify.clone(),
+                            guard.stored.spotify_client_id.clone(),
+                        )
                     };
                     let Some(mut imp) = imp_opt else {
                         return Err(String::from("Imported Spotify playlist not found."));
                     };
+
+                    // 1. Prefer full live paginated Spotify API when connected (supports >100 tracks & instant updates)
+                    let mut live_tracks: Option<Vec<TrackInfo>> = None;
+                    if imp.kind == "playlist" {
+                        if let Some(mut sp) = sp_opt {
+                            if let Ok(updated) = ensure_fresh_spotify(client, &mut sp, &cid).await {
+                                if updated {
+                                    let mut guard =
+                                        self.state.lock().unwrap_or_else(|e| e.into_inner());
+                                    guard.stored.spotify = Some(sp.clone());
+                                    let _ = save_stored_accounts(&self.store_path, &guard.stored);
+                                }
+                                if let Ok(tracks) =
+                                    fetch_spotify_playlist_tracks(client, &sp, raw_id).await
+                                {
+                                    if !tracks.is_empty() {
+                                        live_tracks = Some(tracks);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 2. Fallback: live re-fetch Spotify embed HTML so added tracks still sync even without API auth
+                    if live_tracks.is_none() {
+                        let embed_url =
+                            format!("https://open.spotify.com/embed/{}/{}", imp.kind, raw_id);
+                        if let Ok(resp) = client
+                            .get(&embed_url)
+                            .header("User-Agent", BROWSER_UA)
+                            .timeout(Duration::from_secs(12))
+                            .send()
+                            .await
+                        {
+                            if resp.status().is_success() {
+                                if let Ok(html) = resp.text().await {
+                                    if let Ok(mut parsed) =
+                                        parse_spotify_embed_html(&imp.kind, raw_id, &html)
+                                    {
+                                        let cached_covers: std::collections::HashMap<
+                                            String,
+                                            String,
+                                        > = imp
+                                            .tracks
+                                            .iter()
+                                            .filter_map(|t| {
+                                                if !is_placeholder_or_collage_cover(
+                                                    t.cover_url.as_deref(),
+                                                    imp.cover_url.as_deref(),
+                                                ) {
+                                                    Some((t.id.clone(), t.cover_url.clone()?))
+                                                } else {
+                                                    None
+                                                }
+                                            })
+                                            .collect();
+                                        for tr in &mut parsed.tracks {
+                                            if let Some(c) = cached_covers.get(&tr.id) {
+                                                tr.cover_url = Some(c.clone());
+                                            }
+                                        }
+                                        if !parsed.tracks.is_empty() {
+                                            live_tracks = Some(parsed.tracks);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let mut dirty = false;
+                    if let Some(tracks) = live_tracks {
+                        let changed = tracks.len() != imp.tracks.len()
+                            || tracks
+                                .iter()
+                                .zip(imp.tracks.iter())
+                                .any(|(a, b)| a.id != b.id);
+                        if changed {
+                            imp.tracks = tracks;
+                            dirty = true;
+                        }
+                    }
+
                     if needs_artwork_backfill(imp.cover_url.as_deref(), &imp.tracks)
-                        && enrich_spotify_tracks_artwork(client, imp.cover_url.as_deref(), &mut imp.tracks).await > 0
+                        && enrich_spotify_tracks_artwork(
+                            client,
+                            imp.cover_url.as_deref(),
+                            &mut imp.tracks,
+                        )
+                        .await
+                            > 0
                     {
+                        dirty = true;
+                    }
+                    if dirty {
                         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(slot) = guard
                             .stored
@@ -1774,11 +1946,22 @@ async fn sync_spotify_account_library(
     let mut playlists = Vec::new();
     let mut liked_count = 0usize;
 
-    // Fetch playlists first so if Spotify rate-limits (429) or rejects (403), we abort cleanly
-    // instead of firing multiple wasted requests.
-    let pls_json =
-        spotify_get_json(client, session, "https://api.spotify.com/v1/me/playlists?limit=50").await?;
-    playlists.extend(parse_spotify_playlists_json(&pls_json));
+    // Fetch all user playlists with full pagination so users with >50 playlists never miss any.
+    let mut next_pls_url = Some(String::from(
+        "https://api.spotify.com/v1/me/playlists?limit=50",
+    ));
+    for _ in 0..20 {
+        let Some(url) = next_pls_url.take() else {
+            break;
+        };
+        let pls_json = spotify_get_json(client, session, &url).await?;
+        playlists.extend(parse_spotify_playlists_json(&pls_json));
+        next_pls_url = pls_json
+            .get("next")
+            .and_then(|n| n.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+    }
 
     if let Ok(liked_meta) =
         spotify_get_json(client, session, "https://api.spotify.com/v1/me/tracks?limit=1").await
@@ -1846,17 +2029,18 @@ async fn fetch_spotify_playlist_tracks(
         Some(String::from("https://api.spotify.com/v1/me/tracks?limit=50"))
     } else {
         Some(format!(
-            "https://api.spotify.com/v1/playlists/{}/tracks?limit=50",
+            "https://api.spotify.com/v1/playlists/{}/tracks?limit=100",
             url_encode(playlist_id)
         ))
     };
 
-    for _ in 0..4 {
+    // Paginate up to 100 pages (10,000 tracks for playlists / 5,000 for Liked Songs)
+    for _ in 0..100 {
         let Some(url) = next_url.take() else { break };
         let v = spotify_get_json(client, session, &url).await?;
         if let Some(items) = v.get("items").and_then(|i| i.as_array()) {
             for item in items {
-                if let Some(track_val) = item.get("track") {
+                if let Some(track_val) = item.get("track").or_else(|| item.get("item")) {
                     if let Some(t) = parse_spotify_track_json(track_val) {
                         tracks.push(t);
                     }
@@ -1866,6 +2050,7 @@ async fn fetch_spotify_playlist_tracks(
         next_url = v
             .get("next")
             .and_then(|n| n.as_str())
+            .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
     }
     Ok(tracks)

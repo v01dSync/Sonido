@@ -18,6 +18,7 @@ interface GlowConfig {
   customColor1: string;
   customColor2: string;
   reactMode: "pulse" | "spectrum" | "breathe" | "orbit";
+  monitorMode?: "app" | "all" | "monitor";
   monitorIndex: number;
 }
 
@@ -175,6 +176,7 @@ async function boot() {
     customColor1: "#ff3b30",
     customColor2: "#ff9500",
     reactMode: "pulse",
+    monitorMode: "app",
     monitorIndex: 0,
   };
 

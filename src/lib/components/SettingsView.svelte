@@ -4,10 +4,13 @@
   import type {
     AppUpdateState,
     AudioDeviceInfo,
+    CustomBackgroundInfo,
     DiscordRpcConfig,
     DiscordRpcStatus,
     EqConfig,
     EqStateResponse,
+    GlowConfig,
+    MonitorInfo,
     ResolverStatus,
     SyncedLibraryPayload,
   } from "../types";
@@ -15,9 +18,11 @@
   interface Props {
     themeMode: "dark" | "light";
     lowEndMode: boolean;
-    customBgUrl: string | null;
+    customBg: CustomBackgroundInfo | null;
     bgBlurEnabled: boolean;
     bgBlurPercent: number;
+    glowConfig: GlowConfig;
+    monitors: MonitorInfo[];
     audioDevices: AudioDeviceInfo[];
     preferredDevice: string | null;
     resolverStatus: ResolverStatus | null;
@@ -29,9 +34,12 @@
     isConnectingSpotify: boolean;
     onSetTheme: (mode: "dark" | "light") => void;
     onSetLowEnd: (enabled: boolean) => void;
-    onSetCustomBg: (dataUrl: string | null) => void;
+    onPickCustomBg: () => Promise<void>;
+    onClearCustomBg: () => Promise<void>;
     onSetBgBlurEnabled: (enabled: boolean) => void;
     onSetBgBlurPercent: (percent: number) => void;
+    onUpdateGlowConfig: (patch: Partial<GlowConfig>) => void;
+    onRefreshMonitors: () => Promise<void>;
     onSelectAudioDevice: (name: string) => void;
     onRefreshDevices: () => void;
     onClearCache: () => void;
@@ -60,9 +68,11 @@
   let {
     themeMode,
     lowEndMode,
-    customBgUrl,
+    customBg,
     bgBlurEnabled,
     bgBlurPercent,
+    glowConfig,
+    monitors,
     audioDevices,
     preferredDevice,
     resolverStatus,
@@ -74,9 +84,12 @@
     isConnectingSpotify,
     onSetTheme,
     onSetLowEnd,
-    onSetCustomBg,
+    onPickCustomBg,
+    onClearCustomBg,
     onSetBgBlurEnabled,
     onSetBgBlurPercent,
+    onUpdateGlowConfig,
+    onRefreshMonitors,
     onSelectAudioDevice,
     onRefreshDevices,
     onClearCache,
@@ -103,62 +116,28 @@
   }: Props = $props();
 
   let pasteOpen = $state(false);
-  let bgFileInputEl = $state<HTMLInputElement | null>(null);
   let bgUploadError = $state<string | null>(null);
   let isProcessingBg = $state(false);
   const changelogReleases = getChangelogReleases();
 
-  async function fileToOptimizedDataUrl(file: File): Promise<string> {
-    const rawDataUrl = await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result ?? ""));
-      reader.onerror = () => reject(new Error("Could not read selected image file."));
-      reader.readAsDataURL(file);
-    });
-    if (file.size <= 1_800_000) {
-      return rawDataUrl;
-    }
-    return await new Promise<string>((resolve) => {
-      const img = new Image();
-      img.onload = () => {
-        const maxSide = 1920;
-        const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
-        const w = Math.max(1, Math.round(img.width * scale));
-        const h = Math.max(1, Math.round(img.height * scale));
-        const canvas = document.createElement("canvas");
-        canvas.width = w;
-        canvas.height = h;
-        const ctx = canvas.getContext("2d");
-        if (!ctx) {
-          resolve(rawDataUrl);
-          return;
-        }
-        ctx.drawImage(img, 0, 0, w, h);
-        resolve(canvas.toDataURL("image/jpeg", 0.86));
-      };
-      img.onerror = () => resolve(rawDataUrl);
-      img.src = rawDataUrl;
-    });
-  }
-
-  async function handleBgFileChange(e: Event) {
-    const input = e.currentTarget as HTMLInputElement;
-    const file = input.files?.[0];
-    input.value = "";
-    if (!file) return;
-    if (!file.type.startsWith("image/")) {
-      bgUploadError = "Please select a valid image file (PNG, JPG, WebP, or GIF).";
-      return;
-    }
+  async function handlePickBgClick() {
     bgUploadError = null;
     isProcessingBg = true;
     try {
-      const dataUrl = await fileToOptimizedDataUrl(file);
-      onSetCustomBg(dataUrl);
+      await onPickCustomBg();
     } catch (err) {
       bgUploadError = String(err);
     } finally {
       isProcessingBg = false;
+    }
+  }
+
+  async function handleResetBgClick() {
+    bgUploadError = null;
+    try {
+      await onClearCustomBg();
+    } catch (err) {
+      bgUploadError = String(err);
     }
   }
   const latestRelease = changelogReleases[0] ?? null;
@@ -457,33 +436,23 @@
         <div>
           <h3>Custom Background &amp; Blur</h3>
           <p>
-            Upload your own wallpaper image (blur automatically resets to 0% on upload). Blur control works on both custom backgrounds and dynamic album art.
+            Pick a lossless image, animated GIF, or looping <code>.mp4</code> / <code>.webm</code> video wallpaper — zero compression, instant loading, and blur resets to 0% on change.
           </p>
         </div>
         <div class="bg-actions-row">
-          <input
-            bind:this={bgFileInputEl}
-            type="file"
-            accept="image/*"
-            class="hidden-file-input"
-            onchange={handleBgFileChange}
-          />
           <button
             type="button"
             class="glass-btn primary"
             disabled={isProcessingBg}
-            onclick={() => bgFileInputEl?.click()}
+            onclick={handlePickBgClick}
           >
-            {isProcessingBg ? "Loading..." : customBgUrl ? "Change Background" : "Upload Background"}
+            {isProcessingBg ? "Copying..." : customBg ? "Change Background" : "Upload Background"}
           </button>
-          {#if customBgUrl}
+          {#if customBg}
             <button
               type="button"
               class="glass-btn"
-              onclick={() => {
-                bgUploadError = null;
-                onSetCustomBg(null);
-              }}
+              onclick={handleResetBgClick}
             >
               Reset to Album Art
             </button>
@@ -491,13 +460,29 @@
         </div>
       </div>
 
-      {#if customBgUrl}
+      {#if customBg}
         <div class="bg-preview-row">
-          <div
-            class="bg-preview-thumb"
-            style={`background-image: url('${customBgUrl}'); filter: ${bgBlurEnabled ? `blur(${Math.round((bgBlurPercent / 100) * 18)}px)` : "none"};`}
-          ></div>
-          <span class="dl-hint">Custom background active. Toggle blur below to soften or keep crisp.</span>
+          {#if customBg.mediaType === "video"}
+            <video
+              class="bg-preview-thumb"
+              src={customBg.url}
+              autoplay
+              loop
+              muted
+              playsinline
+              style={`filter: ${bgBlurEnabled ? `blur(${Math.round((bgBlurPercent / 100) * 18)}px)` : "none"};`}
+            ></video>
+          {:else}
+            <img
+              class="bg-preview-thumb"
+              src={customBg.url}
+              alt="Custom background preview"
+              style={`filter: ${bgBlurEnabled ? `blur(${Math.round((bgBlurPercent / 100) * 18)}px)` : "none"};`}
+            />
+          {/if}
+          <span class="dl-hint">
+            Active {customBg.mediaType === "video" ? "video" : "image"}: <strong>{customBg.fileName}</strong> (original quality).
+          </span>
         </div>
       {/if}
 
@@ -540,6 +525,81 @@
           </div>
         {/if}
       </div>
+    </div>
+
+    <!-- Ambient Edge Glow Display Targeting -->
+    <div class="glass-card span-wide">
+      <div class="card-top">
+        <div>
+          <div class="eq-title-row">
+            <h3>Ambient Edge Glow Displays</h3>
+            <span class="eq-badge active">
+              {monitors.length} {monitors.length === 1 ? "DISPLAY" : "DISPLAYS"} DETECTED
+            </span>
+          </div>
+          <p>
+            Auto-detects connected monitors. Choose whether edge glow follows the Sonido window, lights up all monitors, or stays pinned to one display.
+          </p>
+        </div>
+        <div class="bg-actions-row">
+          <button type="button" class="glass-btn" onclick={onRefreshMonitors}>Refresh Displays</button>
+          <button
+            type="button"
+            class="ios-switch"
+            class:on={glowConfig.enabled}
+            aria-label="Toggle Ambient Edge Glow"
+            aria-pressed={glowConfig.enabled}
+            onclick={() => onUpdateGlowConfig({ enabled: !glowConfig.enabled })}
+          >
+            <span class="knob"></span>
+          </button>
+        </div>
+      </div>
+
+      <div class="monitor-mode-row" role="group" aria-label="Glow monitor target mode">
+        <button
+          type="button"
+          class="glass-btn"
+          class:primary={glowConfig.monitorMode === "app"}
+          onclick={() => onUpdateGlowConfig({ monitorMode: "app" })}
+        >
+          Follow App Window
+        </button>
+        <button
+          type="button"
+          class="glass-btn"
+          class:primary={glowConfig.monitorMode === "all"}
+          onclick={() => onUpdateGlowConfig({ monitorMode: "all" })}
+        >
+          All Monitors ({monitors.length})
+        </button>
+        <button
+          type="button"
+          class="glass-btn"
+          class:primary={glowConfig.monitorMode === "monitor"}
+          onclick={() => onUpdateGlowConfig({ monitorMode: "monitor" })}
+        >
+          Specific Monitor
+        </button>
+      </div>
+
+      {#if glowConfig.monitorMode === "monitor"}
+        <div class="device-list">
+          {#each monitors as m (m.index)}
+            <button
+              type="button"
+              class="device-row"
+              class:active={glowConfig.monitorIndex === m.index}
+              onclick={() => onUpdateGlowConfig({ monitorIndex: m.index, monitorMode: "monitor" })}
+            >
+              <span>{m.name}</span>
+              {#if glowConfig.monitorIndex === m.index}
+                <span class="active-tag">Selected</span>
+              {/if}
+            </button>
+          {/each}
+        </div>
+      {/if}
     </div>
 
     <!-- Audio Output Device -->
@@ -2152,10 +2212,6 @@
     line-height: 1.45;
   }
 
-  .hidden-file-input {
-    display: none;
-  }
-
   .bg-actions-row {
     display: flex;
     align-items: center;
@@ -2175,10 +2231,16 @@
     height: 54px;
     border-radius: 10px;
     border: 1px solid var(--glass-border-strong);
-    background-size: cover;
-    background-position: center;
+    object-fit: cover;
     flex-shrink: 0;
     overflow: hidden;
+  }
+
+  .monitor-mode-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
   }
 
   .bg-blur-controls {

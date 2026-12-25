@@ -88,7 +88,14 @@ export interface GlowConfig {
   customColor1: string;
   customColor2: string;
   reactMode: "pulse" | "spectrum" | "breathe" | "orbit";
+  monitorMode: "app" | "all" | "monitor";
   monitorIndex: number;
+}
+
+export interface CustomBackgroundInfo {
+  url: string;
+  mediaType: "image" | "video";
+  fileName: string;
 }
 
 export interface MonitorInfo {

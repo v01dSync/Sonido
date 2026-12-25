@@ -248,7 +248,7 @@ pub struct AudioEngine {
     shared: Arc<SharedAudioState>,
     cmd_tx: mpsc::Sender<EngineCommand>,
     channel_slot: Arc<Mutex<Option<Channel<AudioFrame>>>>,
-    glow_channel_slot: Arc<Mutex<Option<Channel<AudioFrame>>>>,
+    glow_channel_slot: Arc<Mutex<Vec<(String, Channel<AudioFrame>)>>>,
     lyrics_channel_slot: Arc<Mutex<Option<Channel<AudioFrame>>>>,
     pipe: Arc<Mutex<OutputPipe>>,
     eq_swap_prod: Mutex<HeapProd<EqRuntimeParams>>,
@@ -328,7 +328,8 @@ impl AudioEngine {
             .map_err(|e| format!("Failed to spawn decoder thread: {e}"))?;
 
         let channel_slot: Arc<Mutex<Option<Channel<AudioFrame>>>> = Arc::new(Mutex::new(None));
-        let glow_channel_slot: Arc<Mutex<Option<Channel<AudioFrame>>>> = Arc::new(Mutex::new(None));
+        let glow_channel_slot: Arc<Mutex<Vec<(String, Channel<AudioFrame>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
         let lyrics_channel_slot: Arc<Mutex<Option<Channel<AudioFrame>>>> = Arc::new(Mutex::new(None));
         let fft_shared = Arc::clone(&shared);
         let fft_channel_slot = Arc::clone(&channel_slot);
@@ -465,9 +466,25 @@ impl AudioEngine {
         }
     }
 
-    pub fn set_glow_channel(&self, channel: Option<Channel<AudioFrame>>) {
+    pub fn add_glow_channel(&self, label: String, channel: Channel<AudioFrame>) {
         if let Ok(mut guard) = self.glow_channel_slot.lock() {
-            *guard = channel;
+            if let Some((_, existing)) = guard.iter_mut().find(|(l, _)| l == &label) {
+                *existing = channel;
+            } else {
+                guard.push((label, channel));
+            }
+        }
+    }
+
+    pub fn clear_glow_channels(&self) {
+        if let Ok(mut guard) = self.glow_channel_slot.lock() {
+            guard.clear();
+        }
+    }
+
+    pub fn retain_glow_channels(&self, labels: &[String]) {
+        if let Ok(mut guard) = self.glow_channel_slot.lock() {
+            guard.retain(|(l, _)| labels.iter().any(|k| k == l));
         }
     }
 
@@ -1658,7 +1675,7 @@ mod tests {
 
 fn send_audio_frame(
     channel_slot: Option<&Arc<Mutex<Option<Channel<AudioFrame>>>>>,
-    glow_slot: &Arc<Mutex<Option<Channel<AudioFrame>>>>,
+    glow_slot: &Arc<Mutex<Vec<(String, Channel<AudioFrame>)>>>,
     lyrics_slot: &Arc<Mutex<Option<Channel<AudioFrame>>>>,
     frame: &AudioFrame,
 ) {
@@ -1669,10 +1686,8 @@ fn send_audio_frame(
             }
         }
     }
-    if let Ok(guard) = glow_slot.lock() {
-        if let Some(ch) = guard.as_ref() {
-            let _ = ch.send(frame.clone());
-        }
+    if let Ok(mut guard) = glow_slot.lock() {
+        guard.retain(|(_, ch)| ch.send(frame.clone()).is_ok());
     }
     if let Ok(guard) = lyrics_slot.lock() {
         if let Some(ch) = guard.as_ref() {
@@ -1685,7 +1700,7 @@ fn fft_broadcaster_loop(
     mut fft_cons: HeapCons<f32>,
     shared: Arc<SharedAudioState>,
     channel_slot: Arc<Mutex<Option<Channel<AudioFrame>>>>,
-    glow_slot: Arc<Mutex<Option<Channel<AudioFrame>>>>,
+    glow_slot: Arc<Mutex<Vec<(String, Channel<AudioFrame>)>>>,
     lyrics_slot: Arc<Mutex<Option<Channel<AudioFrame>>>>,
 ) {
     let mut analyzer = FftAnalyzer::new();
@@ -1697,7 +1712,7 @@ fn fft_broadcaster_loop(
     loop {
         let visible = shared.ui_visible.load(Ordering::Relaxed);
         let focused = shared.ui_focused.load(Ordering::Relaxed);
-        let has_overlays = glow_slot.lock().ok().map(|g| g.is_some()).unwrap_or(false)
+        let has_overlays = glow_slot.lock().ok().map(|g| !g.is_empty()).unwrap_or(false)
             || lyrics_slot.lock().ok().map(|g| g.is_some()).unwrap_or(false);
         let need_fft = (visible && focused) || has_overlays;
 

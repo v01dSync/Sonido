@@ -29,10 +29,14 @@ use sources::cache::{AudioCacheManager, StreamPlayTarget};
 use sources::lyrics::{resolve_lyrics_for_track, LyricsCacheManager};
 use sources::puller::{resolve_audio_stream, resolve_video_id};
 use sources::search::search_music;
+use visuals::background::{
+    build_background_response, clear_custom_background as remove_custom_bg_files,
+    load_custom_background, save_custom_background as copy_custom_bg_file, CustomBackgroundInfo,
+};
 use visuals::colors::{ColorPalette, PaletteCache};
 use visuals::glow_window::{
-    apply_glow_window, list_monitors, reassert_glow_topmost, GlowConfig, MonitorInfo,
-    GLOW_WINDOW_LABEL,
+    apply_glow_window, close_all_glow_windows, has_active_glow_window, list_monitors,
+    reassert_glow_topmost, resolve_target_monitor_indices, GlowConfig, MonitorInfo,
 };
 use visuals::lyrics_window::{
     apply_lyrics_window, LyricsConfig, LYRICS_WINDOW_LABEL,
@@ -51,6 +55,7 @@ pub struct AppState {
     pub glow_config: Arc<Mutex<GlowConfig>>,
     pub lyrics_config: Arc<Mutex<LyricsConfig>>,
     pub eq_config_path: PathBuf,
+    pub bg_dir: PathBuf,
     pub accounts: Arc<AccountsManager>,
 }
 
@@ -128,8 +133,14 @@ fn subscribe_audio_frames(state: State<'_, AppState>, channel: Channel<AudioFram
 }
 
 #[tauri::command]
-fn subscribe_glow_frames(state: State<'_, AppState>, channel: Channel<AudioFrame>) {
-    state.engine.set_glow_channel(Some(channel));
+fn subscribe_glow_frames(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    channel: Channel<AudioFrame>,
+) {
+    state
+        .engine
+        .add_glow_channel(window.label().to_string(), channel);
 }
 
 #[tauri::command]
@@ -231,13 +242,32 @@ async fn set_glow_config(
     config: GlowConfig,
 ) -> Result<GlowConfig, String> {
     if !config.enabled {
-        state.engine.set_glow_channel(None);
+        state.engine.clear_glow_channels();
     }
     if let Ok(mut guard) = state.glow_config.lock() {
         *guard = config.clone();
     }
-    apply_glow_window(&app, &config)?;
+    let active_labels = apply_glow_window(&app, &config)?;
+    state.engine.retain_glow_channels(&active_labels);
     Ok(config)
+}
+
+#[tauri::command]
+fn get_custom_background(state: State<'_, AppState>) -> Option<CustomBackgroundInfo> {
+    load_custom_background(&state.bg_dir)
+}
+
+#[tauri::command]
+fn save_custom_background(
+    state: State<'_, AppState>,
+    source_path: String,
+) -> Result<CustomBackgroundInfo, String> {
+    copy_custom_bg_file(&state.bg_dir, std::path::Path::new(&source_path))
+}
+
+#[tauri::command]
+fn clear_custom_background(state: State<'_, AppState>) {
+    remove_custom_bg_files(&state.bg_dir);
 }
 
 #[tauri::command]
@@ -1283,6 +1313,24 @@ pub fn run() {
         .expect("Failed to build HTTP client");
 
     tauri::Builder::default()
+        .register_uri_scheme_protocol("sonidobg", |ctx, req| {
+            let range = req
+                .headers()
+                .get("range")
+                .or_else(|| req.headers().get("Range"))
+                .and_then(|v| v.to_str().ok());
+            if let Some(state) = ctx.app_handle().try_state::<AppState>() {
+                build_background_response(&state.bg_dir, range)
+            } else {
+                let fallback = ctx
+                    .app_handle()
+                    .path()
+                    .app_local_data_dir()
+                    .unwrap_or_else(|_| std::env::temp_dir().join("Sonido"))
+                    .join("backgrounds");
+                build_background_response(&fallback, range)
+            }
+        })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -1300,6 +1348,7 @@ pub fn run() {
             let cache_dir = app_data.join("cache").join("audio");
             let lyrics_cache_dir = app_data.join("cache").join("lyrics");
             let eq_config_path = app_data.join("eq_config.json");
+            let bg_dir = app_data.join("backgrounds");
             let discord_config_path = app_data.join("discord_rpc.json");
             let accounts = Arc::new(AccountsManager::new(app_data.join("accounts.dat")));
             let discord = Arc::new(DiscordRpcManager::new(discord_config_path));
@@ -1337,16 +1386,44 @@ pub fn run() {
                 glow_config: Arc::new(Mutex::new(GlowConfig::default())),
                 lyrics_config: Arc::new(Mutex::new(LyricsConfig::default())),
                 eq_config_path,
+                bg_dir,
                 accounts,
             });
 
-            // Re-assert topmost z-order while glow-overlay is active so clicking the
-            // Windows Start button or taskbar never hides the bottom edge glow.
+            // Auto-detect display changes & re-assert topmost z-order for all active glow windows.
             let app_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
+                let mut last_monitors_sig = String::new();
                 loop {
                     tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
-                    if app_handle.get_webview_window(GLOW_WINDOW_LABEL).is_some() {
+                    let monitors = list_monitors(&app_handle);
+                    let sig = monitors
+                        .iter()
+                        .map(|m| format!("{}:{}:{}x{}:{}", m.index, m.name, m.width, m.height, m.is_primary))
+                        .collect::<Vec<_>>()
+                        .join("|");
+                    if !last_monitors_sig.is_empty() && sig != last_monitors_sig {
+                        let _ = app_handle.emit("sonido://monitors-updated", &monitors);
+                        let cfg = app_handle
+                            .state::<AppState>()
+                            .glow_config
+                            .lock()
+                            .ok()
+                            .map(|g| g.clone());
+                        if let Some(cfg) = cfg {
+                            if cfg.enabled {
+                                if let Ok(labels) = apply_glow_window(&app_handle, &cfg) {
+                                    app_handle
+                                        .state::<AppState>()
+                                        .engine
+                                        .retain_glow_channels(&labels);
+                                }
+                            }
+                        }
+                    }
+                    last_monitors_sig = sig;
+
+                    if has_active_glow_window(&app_handle) {
                         reassert_glow_topmost(&app_handle);
                     }
                 }
@@ -1358,9 +1435,7 @@ pub fn run() {
                 match event {
                     WindowEvent::CloseRequested { .. } => {
                         window.app_handle().state::<AppState>().discord.shutdown();
-                        if let Some(glow) = window.app_handle().get_webview_window(GLOW_WINDOW_LABEL) {
-                            let _ = glow.close();
-                        }
+                        close_all_glow_windows(window.app_handle());
                         if let Some(lyrics) = window.app_handle().get_webview_window(LYRICS_WINDOW_LABEL) {
                             let _ = lyrics.close();
                         }
@@ -1371,10 +1446,31 @@ pub fn run() {
                             let _ = sp_login.close();
                         }
                     }
+                    WindowEvent::Moved(_) => {
+                        let app_handle = window.app_handle().clone();
+                        let state = app_handle.state::<AppState>();
+                        let cfg = state.glow_config.lock().ok().map(|g| g.clone());
+                        if let Some(cfg) = cfg {
+                            if cfg.enabled && cfg.monitor_mode == "app" {
+                                let target = resolve_target_monitor_indices(&app_handle, &cfg);
+                                let desired_label = target
+                                    .first()
+                                    .map(|&i| visuals::glow_window::glow_label_for_monitor(i));
+                                let current = visuals::glow_window::active_glow_labels(&app_handle);
+                                if let Some(desired) = desired_label {
+                                    if current.len() != 1 || current[0] != desired {
+                                        if let Ok(labels) = apply_glow_window(&app_handle, &cfg) {
+                                            state.engine.retain_glow_channels(&labels);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     WindowEvent::Focused(focused) => {
                         let app_handle = window.app_handle().clone();
                         app_handle.state::<AppState>().engine.set_ui_focused(*focused);
-                        if app_handle.get_webview_window(GLOW_WINDOW_LABEL).is_some() {
+                        if has_active_glow_window(&app_handle) {
                             reassert_glow_topmost(&app_handle);
                         }
                     }
@@ -1392,6 +1488,9 @@ pub fn run() {
             fetch_lyrics,
             get_glow_config,
             set_glow_config,
+            get_custom_background,
+            save_custom_background,
+            clear_custom_background,
             get_lyrics_config,
             set_lyrics_config,
             get_monitors,

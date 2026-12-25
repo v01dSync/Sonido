@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "glow",
   "description": "Capability for the click-through edge glow overlay window",
-  "windows": ["glow-overlay"],
+  "windows": ["glow-overlay", "glow-overlay-*"],
   "permissions": [
     "core:default",
     "core:event:default"

@@ -4,6 +4,7 @@ import type {
   AudioDeviceInfo,
   AudioFrame,
   ColorPalette,
+  CustomBackgroundInfo,
   DiscordRpcConfig,
   DiscordRpcStatus,
   DownloadedTrackItem,
@@ -269,6 +270,28 @@ export async function pickAndImportAutoeqFile(): Promise<EqStateResponse | null>
 
 export function importAutoeqText(text: string, name?: string): Promise<EqStateResponse> {
   return invoke<EqStateResponse>("import_autoeq_text", { text, name: name ?? null });
+}
+
+export function getCustomBackground(): Promise<CustomBackgroundInfo | null> {
+  return invoke<CustomBackgroundInfo | null>("get_custom_background");
+}
+
+export async function pickAndSaveCustomBackground(): Promise<CustomBackgroundInfo | null> {
+  const selected = await open({
+    multiple: false,
+    filters: [
+      {
+        name: "Images, GIFs & Videos",
+        extensions: ["png", "jpg", "jpeg", "webp", "gif", "bmp", "avif", "mp4", "m4v", "webm", "mov"],
+      },
+    ],
+  });
+  if (!selected || Array.isArray(selected)) return null;
+  return invoke<CustomBackgroundInfo>("save_custom_background", { sourcePath: selected });
+}
+
+export function clearCustomBackground(): Promise<void> {
+  return invoke<void>("clear_custom_background");
 }
 
 export function setUiVisibility(focused: boolean, visible: boolean): Promise<void> {
