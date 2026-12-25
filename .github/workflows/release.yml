@@ -231,3 +231,87 @@ jobs:
           files: release-assets/*
           prerelease: false
           make_latest: true
+
+      - name: Notify Discord release channel
+        if: success()
+        shell: pwsh
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:DISCORD_WEBHOOK_URL)) {
+            Write-Host "DISCORD_WEBHOOK_URL not set; skipping Discord notification."
+            exit 0
+          }
+
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $repo = $env:GITHUB_REPOSITORY
+          $releaseUrl = "https://github.com/$repo/releases/tag/$tag"
+
+          $notes = ""
+          if (Test-Path "CHANGELOG.md") {
+            $clLines = Get-Content "CHANGELOG.md"
+            $capture = $false
+            $buf = @()
+            foreach ($line in $clLines) {
+              if ($line -match '^##\s+') {
+                if ($capture) { break }
+                $capture = $true
+                continue
+              }
+              if ($capture) { $buf += $line }
+            }
+            $notes = ($buf -join "`n").Trim()
+          }
+          if (-not $notes) {
+            $notes = "A new Sonido release is now available."
+          }
+          if ($notes.Length -gt 3800) {
+            $notes = $notes.Substring(0, 3800) + "`n..."
+          }
+
+          $links = Get-ChildItem "release-assets" |
+            Where-Object { $_.Extension -in ".exe", ".msi", ".zip" } |
+            ForEach-Object {
+              $mb = [math]::Round($_.Length / 1MB, 2)
+              $url = "https://github.com/$repo/releases/download/$tag/$($_.Name)"
+              $label = if ($_.Name -like "*portable*") {
+                "Portable (.exe)"
+              } elseif ($_.Name -like "*setup*") {
+                "Installer (.exe)"
+              } elseif ($_.Extension -eq ".msi") {
+                "Installer (.msi)"
+              } else {
+                $_.Name
+              }
+              "• **$label** — [$($_.Name) ($mb MB)]($url)"
+            }
+          $downloadsField = if ($links) { $links -join "`n" } else { "[Open Release Page]($releaseUrl)" }
+
+          $payload = [ordered]@{
+            content = "@everyone New **Sonido $tag** update is live! Download the latest build below:"
+            allowed_mentions = @{ parse = @("everyone") }
+            embeds = @(
+              [ordered]@{
+                title = "Sonido $tag — Release Notes"
+                url = $releaseUrl
+                description = $notes
+                color = 5793266
+                fields = @(
+                  [ordered]@{
+                    name = "Downloads"
+                    value = $downloadsField
+                    inline = $false
+                  }
+                )
+                footer = @{ text = "Sonido Desktop • Windows x64" }
+                timestamp = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+              }
+            )
+          } | ConvertTo-Json -Depth 8
+
+          Invoke-RestMethod `
+            -Uri $env:DISCORD_WEBHOOK_URL `
+            -Method Post `
+            -ContentType "application/json; charset=utf-8" `
+            -Body ([System.Text.Encoding]::UTF8.GetBytes($payload))
+          Write-Host "Discord notification sent for $tag."
