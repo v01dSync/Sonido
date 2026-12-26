@@ -145,7 +145,7 @@
 </script>
 
 <section class="home-root" class:low-end={lowEndMode}>
-  <!-- Top mood capsules -->
+  <!-- Top mood & quick-access capsules (Sonido-Mobile style) -->
   <div class="mood-row">
     {#each moods as mood (mood)}
       <button
@@ -157,6 +157,16 @@
         {mood}
       </button>
     {/each}
+    <span class="mood-divider" aria-hidden="true"></span>
+    <button type="button" class="mood-pill quick-chip-link" onclick={() => onNavigate("queue")}>
+      Downloads
+    </button>
+    <button type="button" class="mood-pill quick-chip-link" onclick={onAddFiles}>
+      + Local
+    </button>
+    <button type="button" class="mood-pill quick-chip-link" onclick={() => onNavigate("lyrics")}>
+      Lyrics
+    </button>
   </div>
 
   <!-- Greeting -->
@@ -540,7 +550,21 @@
   .mood-row {
     display: flex;
     flex-wrap: wrap;
+    align-items: center;
     gap: 8px;
+  }
+
+  .mood-divider {
+    width: 1px;
+    height: 18px;
+    background: var(--glass-border-strong);
+    margin: 0 2px;
+    opacity: 0.6;
+  }
+
+  .mood-pill.quick-chip-link {
+    color: var(--text-primary);
+    border-color: var(--glass-border-strong);
   }
 
   .mood-pill {

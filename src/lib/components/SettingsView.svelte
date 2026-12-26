@@ -20,6 +20,7 @@
 
   interface Props {
     themeMode: "dark" | "light";
+    uiStyle: "glass" | "solid";
     lowEndMode: boolean;
     customBg: CustomBackgroundInfo | null;
     bgBlurEnabled: boolean;
@@ -38,6 +39,7 @@
     isSyncingAccounts: boolean;
     isConnectingSpotify: boolean;
     onSetTheme: (mode: "dark" | "light") => void;
+    onSetUiStyle: (style: "glass" | "solid") => void;
     onSetLowEnd: (enabled: boolean) => void;
     onPickCustomBg: () => Promise<void>;
     onClearCustomBg: () => Promise<void>;
@@ -80,6 +82,7 @@
 
   let {
     themeMode,
+    uiStyle,
     lowEndMode,
     customBg,
     bgBlurEnabled,
@@ -98,6 +101,7 @@
     isSyncingAccounts,
     isConnectingSpotify,
     onSetTheme,
+    onSetUiStyle,
     onSetLowEnd,
     onPickCustomBg,
     onClearCustomBg,
@@ -449,22 +453,41 @@
       <h1>Settings</h1>
     </div>
 
-    <!-- Segmented Liquid Glass Dark / Light Switch -->
-    <div class="segmented-glass" role="group" aria-label="Appearance mode">
-      <button
-        type="button"
-        class:active={themeMode === "dark"}
-        onclick={() => onSetTheme("dark")}
-      >
-        Dark Glass
-      </button>
-      <button
-        type="button"
-        class:active={themeMode === "light"}
-        onclick={() => onSetTheme("light")}
-      >
-        Light Glass
-      </button>
+    <!-- Segmented Liquid Glass / Material 3 & Dark / Light Switches -->
+    <div class="settings-toggles">
+      <div class="segmented-glass" role="group" aria-label="UI style">
+        <button
+          type="button"
+          class:active={uiStyle === "glass"}
+          onclick={() => onSetUiStyle("glass")}
+        >
+          Liquid Glass
+        </button>
+        <button
+          type="button"
+          class:active={uiStyle === "solid"}
+          onclick={() => onSetUiStyle("solid")}
+        >
+          Material 3
+        </button>
+      </div>
+
+      <div class="segmented-glass" role="group" aria-label="Appearance mode">
+        <button
+          type="button"
+          class:active={themeMode === "dark"}
+          onclick={() => onSetTheme("dark")}
+        >
+          Dark
+        </button>
+        <button
+          type="button"
+          class:active={themeMode === "light"}
+          onclick={() => onSetTheme("light")}
+        >
+          Light
+        </button>
+      </div>
     </div>
   </header>
 
@@ -828,7 +851,7 @@
     </div>
 
     <!-- Real-Time Parametric DSP & AutoEQ Engine -->
-    <div class="glass-card span-wide">
+    <div class="glass-card span-wide eq-themed-card">
       <div class="card-top eq-head">
         <div>
           <div class="eq-title-row">
@@ -1768,6 +1791,31 @@
     justify-content: space-between;
     flex-wrap: wrap;
     gap: 14px;
+  }
+
+  .settings-toggles {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .eq-themed-card {
+    background: var(--eq-card);
+  }
+
+  .eq-themed-card .curve-box {
+    background: var(--eq-graph-bg);
+    color: var(--eq-accent);
+    border-color: var(--glass-border-strong);
+  }
+
+  .eq-themed-card .band-slider {
+    accent-color: var(--eq-thumb);
+  }
+
+  .eq-themed-card .slider-control input[type="range"] {
+    accent-color: var(--eq-accent);
   }
 
   .kicker {

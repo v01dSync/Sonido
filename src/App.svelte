@@ -127,6 +127,7 @@
   type NavTab = "home" | "discover" | "stage" | "queue" | "lyrics" | "settings";
 
   const storedTheme = typeof localStorage !== "undefined" ? localStorage.getItem("sonido_theme_mode") : null;
+  const storedUiStyle = typeof localStorage !== "undefined" ? localStorage.getItem("sonido_ui_style") : null;
   const storedLowEnd = typeof localStorage !== "undefined" ? localStorage.getItem("sonido_low_end_mode") : null;
   const storedSidebar = typeof localStorage !== "undefined" ? localStorage.getItem("sonido_sidebar_expanded") : null;
   const storedShuffle = typeof localStorage !== "undefined" ? localStorage.getItem("sonido_shuffle_enabled") : null;
@@ -137,6 +138,7 @@
   const parsedBlurPct = storedBgBlurPct !== null ? Number(storedBgBlurPct) : NaN;
 
   let themeMode = $state<"dark" | "light">(storedTheme === "light" ? "light" : "dark");
+  let uiStyle = $state<"glass" | "solid">(storedUiStyle === "solid" ? "solid" : "glass");
   let lowEndMode = $state<boolean>(storedLowEnd === "true");
   let customBg = $state<CustomBackgroundInfo | null>(null);
   let bgVideoEl = $state<HTMLVideoElement | null>(null);
@@ -389,6 +391,15 @@
     document.documentElement.dataset.theme = themeMode;
     try {
       localStorage.setItem("sonido_theme_mode", themeMode);
+    } catch {
+      // ignore storage errors
+    }
+  });
+
+  $effect(() => {
+    document.documentElement.dataset.uiStyle = uiStyle;
+    try {
+      localStorage.setItem("sonido_ui_style", uiStyle);
     } catch {
       // ignore storage errors
     }
@@ -2233,7 +2244,7 @@
       style={`filter: ${effectiveBgBlurPx > 0 ? `blur(${effectiveBgBlurPx}px) saturate(112%)` : "none"}; inset: ${effectiveBgBlurPx > 0 ? "-12%" : "0"}; transform: translate3d(0, 0, 0) scale(${effectiveBgBlurPx > 0 ? 1.08 : 1});`}
       aria-hidden="true"
     />
-  {:else if !lowEndMode && uiVisible && uiFocused}
+  {:else if !lowEndMode && uiStyle === "glass" && uiVisible && uiFocused}
     <div
       class="ambient-backdrop"
       style={`background-image: url('${coverFor(currentTrack) || sonidoLogo}'); filter: ${effectiveBgBlurPx > 0 ? `blur(${effectiveBgBlurPx}px) saturate(115%)` : "none"}; inset: ${effectiveBgBlurPx > 0 ? "-12%" : "0"}; transform: translate3d(0, 0, 0) scale(${effectiveBgBlurPx > 0 ? 1.08 : 1});`}
@@ -2522,6 +2533,16 @@
         {/if}
       </button>
 
+      <!-- UI Style Quick Switch (Liquid Glass / Material 3) -->
+      <button
+        type="button"
+        class="pill-btn"
+        onclick={() => (uiStyle = uiStyle === "glass" ? "solid" : "glass")}
+        title="Switch between Liquid Glass and Material 3 Expressive UI"
+      >
+        <span>{uiStyle === "glass" ? "Glass" : "M3"}</span>
+      </button>
+
       <!-- Theme Switch Pill (Light / Dark) -->
       <button
         type="button"
@@ -2798,6 +2819,8 @@
                       class="result-art"
                       src={coverFor(track) ?? sonidoLogo}
                       alt={track.title}
+                      loading="lazy"
+                      decoding="async"
                       referrerpolicy="no-referrer"
                       onerror={(e) => {
                         const img = e.currentTarget as HTMLImageElement;
@@ -2915,6 +2938,7 @@
           lyrics={activeDisplayLyrics}
           activeLyricText={activeLyricIndex >= 0 ? (activeDisplayLyrics?.lines[activeLyricIndex]?.text ?? "") : ""}
           {lowEndMode}
+          {uiStyle}
           {shuffleEnabled}
           {repeatMode}
           {autoQueueEnabled}
@@ -3130,6 +3154,7 @@
       {:else}
         <SettingsView
           {themeMode}
+          {uiStyle}
           {lowEndMode}
           {customBg}
           {bgBlurEnabled}
@@ -3148,6 +3173,7 @@
           {isSyncingAccounts}
           {isConnectingSpotify}
           onSetTheme={(m) => (themeMode = m)}
+          onSetUiStyle={(s) => (uiStyle = s)}
           onSetLowEnd={(v) => (lowEndMode = v)}
           onPickCustomBg={handlePickCustomBg}
           onClearCustomBg={handleClearCustomBg}
@@ -3216,6 +3242,7 @@
           class="mini-art"
           src={coverFor(currentTrack) ?? sonidoLogo}
           alt=""
+          decoding="async"
           referrerpolicy="no-referrer"
           onerror={(e) => {
             const img = e.currentTarget as HTMLImageElement;
@@ -4320,11 +4347,26 @@
     cursor: pointer;
     transform: scale(0.985);
     transform-origin: left center;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 56px;
     transition: transform 0.14s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.14s ease, background 0.14s ease;
   }
 
   .lyric-line.past {
     opacity: 0.56;
+  }
+
+  :global(:root[data-ui-style="glass"]) .lyric-line:not(.active):not(.past):not(.plain) {
+    opacity: 0.62;
+  }
+
+  :global(:root[data-ui-style="solid"]) .lyric-line.active {
+    background: var(--bg-glass-strong);
+    border-color: transparent;
+  }
+
+  :global(:root[data-ui-style="solid"]) .ambient-backdrop {
+    opacity: 0.08;
   }
 
   .lyric-line.active {

@@ -1,83 +1,205 @@
-/* Apple Liquid Glass Design Tokens — Pure Neutral Smoked & Pearl Glass */
+/* Sonido Dual Visual Design System — Liquid Glass (default) + Material 3 Expressive */
 :root {
   color-scheme: dark;
   --font-sans: "SF Pro Display", "SF Pro Text", -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI Variable", system-ui, sans-serif;
+  --spring-expressive: cubic-bezier(0.22, 1, 0.36, 1);
 
-  /* Dark Obsidian Liquid Glass */
-  --bg-base: #06070a;
-  --bg-elevated: rgba(255, 255, 255, 0.055);
-  --bg-panel: rgba(20, 22, 27, 0.56);
-  --bg-popover: rgba(18, 20, 26, 0.90);
-  --bg-glass: rgba(255, 255, 255, 0.072);
-  --bg-glass-strong: rgba(255, 255, 255, 0.13);
-  --bg-glass-pill: rgba(255, 255, 255, 0.095);
-  --bg-card: rgba(255, 255, 255, 0.055);
-  --bg-card-hover: rgba(255, 255, 255, 0.105);
+  /* 1. Dark Liquid Glass (Default — matched to Sonido-Mobile DarkGlassTokens) */
+  --bg-base: #04060a;
+  --bg-elevated: rgba(17, 22, 33, 0.62);
+  --bg-panel: rgba(17, 22, 33, 0.72);
+  --bg-popover: rgba(16, 20, 29, 0.92);
+  --bg-glass: rgba(17, 22, 33, 0.76);
+  --bg-glass-strong: rgba(27, 34, 50, 0.84);
+  --bg-glass-pill: rgba(20, 26, 37, 0.68);
+  --bg-card: rgba(17, 22, 33, 0.66);
+  --bg-card-hover: rgba(27, 34, 50, 0.82);
 
-  --glass-border: rgba(255, 255, 255, 0.13);
-  --glass-border-strong: rgba(255, 255, 255, 0.25);
-  --glass-highlight: rgba(255, 255, 255, 0.20);
-  --glass-shadow: 0 22px 48px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.16);
-  --glass-shadow-soft: 0 12px 30px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  /* Optical convex upper-left specular rim highlight (sonidoBubbleHighlight) */
+  --glass-border: rgba(255, 255, 255, 0.19);
+  --glass-border-strong: rgba(255, 255, 255, 0.34);
+  --glass-highlight: rgba(255, 255, 255, 0.36);
+  --glass-shadow:
+    0 22px 48px rgba(0, 0, 0, 0.54),
+    inset 0 1px 0 rgba(255, 255, 255, 0.32),
+    inset 1px 0 0 rgba(255, 255, 255, 0.12),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.22);
+  --glass-shadow-soft:
+    0 12px 28px rgba(0, 0, 0, 0.36),
+    inset 0 1px 0 rgba(255, 255, 255, 0.26),
+    inset 1px 0 0 rgba(255, 255, 255, 0.10);
 
-  --glass-blur: blur(38px) saturate(165%);
+  --glass-blur: blur(36px) saturate(165%);
   --glass-blur-soft: blur(22px) saturate(145%);
 
-  --text-primary: rgba(255, 255, 255, 0.96);
-  --text-secondary: rgba(255, 255, 255, 0.66);
-  --text-muted: rgba(255, 255, 255, 0.42);
+  --text-primary: #f6f8fc;
+  --text-secondary: rgba(205, 214, 230, 0.72);
+  --text-muted: #8d98ac;
 
-  /* Pure Frosted Monochrome Accents — zero green, zero blue/purple */
-  --accent: rgba(255, 255, 255, 0.94);
-  --accent-contrast: #090a0d;
-  --accent-soft: rgba(255, 255, 255, 0.14);
-  --accent-border: rgba(255, 255, 255, 0.28);
+  --accent: #ffffff;
+  --accent-contrast: #121418;
+  --accent-brand: #3e8ca6;
+  --accent-soft: rgba(62, 140, 166, 0.18);
+  --accent-border: rgba(255, 255, 255, 0.30);
 
-  --slider-track: rgba(255, 255, 255, 0.20);
-  --slider-fill: rgba(255, 255, 255, 0.95);
+  --slider-track: rgba(255, 255, 255, 0.22);
+  --slider-fill: #f6f8fc;
+
+  /* AutoEQ Dedicated Tokens (Dark Glass) */
+  --eq-canvas: #06070b;
+  --eq-card: rgba(19, 23, 32, 0.76);
+  --eq-graph-bg: #0c1018;
+  --eq-grid: #202938;
+  --eq-accent: #d9b252;
+  --eq-track: #2b3242;
+  --eq-thumb: #f6d98b;
 
   --danger-bg: rgba(255, 255, 255, 0.08);
-  --danger-text: rgba(255, 255, 255, 0.9);
+  --danger-text: #f6f8fc;
 }
 
+/* 2. Light Liquid Glass (LightGlassTokens) */
 :root[data-theme="light"] {
   color-scheme: light;
 
-  /* Apple Pearl Liquid Glass */
-  --bg-base: #eceef2;
-  --bg-elevated: rgba(255, 255, 255, 0.62);
-  --bg-panel: rgba(255, 255, 255, 0.68);
-  --bg-popover: rgba(252, 252, 254, 0.92);
-  --bg-glass: rgba(255, 255, 255, 0.64);
-  --bg-glass-strong: rgba(255, 255, 255, 0.86);
-  --bg-glass-pill: rgba(255, 255, 255, 0.72);
-  --bg-card: rgba(255, 255, 255, 0.58);
-  --bg-card-hover: rgba(255, 255, 255, 0.82);
+  --bg-base: #f6f6f8;
+  --bg-elevated: rgba(255, 255, 255, 0.74);
+  --bg-panel: rgba(255, 255, 255, 0.80);
+  --bg-popover: rgba(255, 255, 255, 0.94);
+  --bg-glass: rgba(255, 255, 255, 0.84);
+  --bg-glass-strong: rgba(255, 255, 255, 0.94);
+  --bg-glass-pill: rgba(255, 255, 255, 0.82);
+  --bg-card: rgba(255, 255, 255, 0.74);
+  --bg-card-hover: rgba(236, 238, 241, 0.90);
 
-  --glass-border: rgba(255, 255, 255, 0.86);
-  --glass-border-strong: rgba(18, 20, 26, 0.16);
+  --glass-border: rgba(0, 0, 0, 0.11);
+  --glass-border-strong: rgba(18, 20, 24, 0.22);
   --glass-highlight: rgba(255, 255, 255, 0.96);
-  --glass-shadow: 0 18px 42px rgba(15, 18, 28, 0.09), inset 0 1px 0 rgba(255, 255, 255, 0.94);
-  --glass-shadow-soft: 0 10px 26px rgba(15, 18, 28, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.88);
+  --glass-shadow:
+    0 18px 42px rgba(15, 18, 28, 0.09),
+    inset 0 1px 0 rgba(255, 255, 255, 0.96),
+    inset 1px 0 0 rgba(255, 255, 255, 0.78);
+  --glass-shadow-soft:
+    0 10px 24px rgba(15, 18, 28, 0.06),
+    inset 0 1px 0 rgba(255, 255, 255, 0.92);
 
   --glass-blur: blur(34px) saturate(160%);
   --glass-blur-soft: blur(20px) saturate(140%);
 
-  --text-primary: #141519;
-  --text-secondary: rgba(20, 21, 25, 0.66);
-  --text-muted: rgba(20, 21, 25, 0.44);
+  --text-primary: #121418;
+  --text-secondary: rgba(18, 20, 24, 0.68);
+  --text-muted: #6b7280;
 
-  /* Crisp Obsidian Frosted Primary on Pearl Glass */
-  --accent: #18191e;
+  --accent: #121418;
   --accent-contrast: #ffffff;
-  --accent-soft: rgba(20, 21, 25, 0.08);
-  --accent-border: rgba(20, 21, 25, 0.20);
+  --accent-brand: #285f73;
+  --accent-soft: rgba(40, 95, 115, 0.12);
+  --accent-border: rgba(18, 20, 24, 0.20);
 
-  --slider-track: rgba(20, 21, 25, 0.15);
-  --slider-fill: #18191e;
+  --slider-track: rgba(18, 20, 24, 0.16);
+  --slider-fill: #121418;
 
-  --danger-bg: rgba(20, 21, 25, 0.08);
-  --danger-text: #141519;
+  /* AutoEQ Warm Ochre (Light Glass) */
+  --eq-canvas: #faf8f4;
+  --eq-card: rgba(241, 238, 231, 0.92);
+  --eq-graph-bg: #fcfbf8;
+  --eq-grid: #e7e2d6;
+  --eq-accent: #8c6e29;
+  --eq-track: #e5dec9;
+  --eq-thumb: #6b531d;
+
+  --danger-bg: rgba(18, 20, 24, 0.08);
+  --danger-text: #121418;
+}
+
+/* 3. Dark Material 3 Expressive (DarkSolidTokens — matte tonal olive-lime, zero blur) */
+:root[data-ui-style="solid"] {
+  --bg-base: #0e100c;
+  --bg-elevated: #191c15;
+  --bg-panel: #151812;
+  --bg-popover: #1d2118;
+  --bg-glass: #191c15;
+  --bg-glass-strong: #23281d;
+  --bg-glass-pill: #20241a;
+  --bg-card: #191c15;
+  --bg-card-hover: #23281d;
+
+  --glass-border: transparent;
+  --glass-border-strong: #2e3426;
+  --glass-highlight: transparent;
+  --glass-shadow: none;
+  --glass-shadow-soft: none;
+  --glass-blur: none;
+  --glass-blur-soft: none;
+
+  --text-primary: #f5f4ed;
+  --text-secondary: #b8bca9;
+  --text-muted: #939887;
+
+  --accent: #b5cf6b;
+  --accent-contrast: #13170a;
+  --accent-brand: #b5cf6b;
+  --accent-soft: #23281d;
+  --accent-border: #3a432d;
+
+  --slider-track: #2f3526;
+  --slider-fill: #b5cf6b;
+
+  --eq-canvas: #0e100c;
+  --eq-card: #191c15;
+  --eq-graph-bg: #141711;
+  --eq-grid: #282e21;
+  --eq-accent: #b5cf6b;
+  --eq-track: #2f3526;
+  --eq-thumb: #b5cf6b;
+
+  --danger-bg: #23281d;
+  --danger-text: #f5f4ed;
+}
+
+/* 4. Light Material 3 Expressive (LightSolidTokens — warm earthy matte tonal, zero blur) */
+:root[data-theme="light"][data-ui-style="solid"] {
+  --bg-base: #f4f2eb;
+  --bg-elevated: #ebe7dc;
+  --bg-panel: #f7f4ec;
+  --bg-popover: #ffffff;
+  --bg-glass: #ffffff;
+  --bg-glass-strong: #ebe7dc;
+  --bg-glass-pill: #e9e5da;
+  --bg-card: #ffffff;
+  --bg-card-hover: #ebe7dc;
+
+  --glass-border: #e0dbd0;
+  --glass-border-strong: #cfc8b8;
+  --glass-highlight: transparent;
+  --glass-shadow: none;
+  --glass-shadow-soft: none;
+  --glass-blur: none;
+  --glass-blur-soft: none;
+
+  --text-primary: #121418;
+  --text-secondary: #4c524b;
+  --text-muted: #5f655e;
+
+  --accent: #2e3323;
+  --accent-contrast: #ffffff;
+  --accent-brand: #546b2e;
+  --accent-soft: #ebe7dc;
+  --accent-border: #d4cdbd;
+
+  --slider-track: #dcd6c7;
+  --slider-fill: #546b2e;
+
+  --eq-canvas: #f7f4ec;
+  --eq-card: #ede8dc;
+  --eq-graph-bg: #fcfbf7;
+  --eq-grid: #e6e0d0;
+  --eq-accent: #8c6e29;
+  --eq-track: #e5dec9;
+  --eq-thumb: #6b531d;
+
+  --danger-bg: #ebe7dc;
+  --danger-text: #121418;
 }
 
 /* Low-End Smooth Mode & Unfocused/Background Mode: suspend GPU blurs & continuous animations */

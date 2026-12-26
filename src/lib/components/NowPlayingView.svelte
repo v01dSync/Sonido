@@ -22,6 +22,7 @@
     lyrics: LyricsTrack | null;
     activeLyricText: string;
     lowEndMode: boolean;
+    uiStyle?: "glass" | "solid";
     shuffleEnabled: boolean;
     repeatMode: RepeatMode;
     autoQueueEnabled: boolean;
@@ -44,6 +45,7 @@
     currentTrack,
     coverUrl,
     sonidoLogo,
+    palette,
     isPlaying,
     isBuffering,
     positionMs,
@@ -54,6 +56,7 @@
     spectrum,
     activeLyricText,
     lowEndMode,
+    uiStyle = "glass",
     shuffleEnabled,
     repeatMode,
     autoQueueEnabled,
@@ -87,6 +90,8 @@
     }
   }
 
+  const isSolid = $derived(uiStyle === "solid");
+  const npTint = $derived(palette.hexes[0] ?? "var(--accent-brand)");
   const progressRatio = $derived(durationMs > 0 ? Math.min(1, Math.max(0, positionMs / durationMs)) : 0);
 
   // Clean symmetric monochrome waveform envelope shaped lightly by live audio spectrum
@@ -123,14 +128,19 @@
   }
 </script>
 
-<section class="np-root" class:low-end={lowEndMode}>
-  <div class="np-glass-card">
+<section class="np-root" class:low-end={lowEndMode} class:solid-mode={isSolid}>
+  <div
+    class="np-glass-card"
+    style={isSolid
+      ? `background: linear-gradient(160deg, color-mix(in srgb, ${npTint} 26%, var(--bg-card)) 0%, var(--bg-card) 68%);`
+      : `background: linear-gradient(145deg, color-mix(in srgb, ${npTint} 14%, var(--bg-glass)) 0%, var(--bg-glass) 60%);`}
+  >
     <div class="np-artwork-col">
       <div
         class="np-art-frame"
         style={!lowEndMode && isPlaying ? `transform: scale(${1 + beat * 0.018});` : ""}
       >
-        <img src={coverUrl || sonidoLogo} alt={currentTrack?.title || "Sonido"} />
+        <img src={coverUrl || sonidoLogo} alt={currentTrack?.title || "Sonido"} decoding="async" />
       </div>
     </div>
 
@@ -172,23 +182,43 @@
         </button>
       {/if}
 
-      <!-- Apple Liquid Glass Waveform Scrubber -->
+      <!-- Liquid Glass Waveform Scrubber / Material 3 Expressive Thick Pill Slider -->
       <div class="wave-block">
-        <button
-          type="button"
-          class="wave-track"
-          aria-label="Seek position"
-          onclick={handleWaveClick}
-        >
-          {#each waveBars as h, idx (idx)}
-            {@const barPos = (idx + 0.5) / waveBars.length}
-            <span
-              class="wave-bar"
-              class:played={barPos <= progressRatio}
-              style={`height: ${Math.round(h * 100)}%;`}
-            ></span>
-          {/each}
-        </button>
+        {#if isSolid}
+          <div
+            class="m3-seek-track"
+            role="slider"
+            tabindex="0"
+            aria-label="Seek position"
+            aria-valuemin="0"
+            aria-valuemax={Math.max(1, durationMs)}
+            aria-valuenow={positionMs}
+            onclick={handleWaveClick}
+            onkeydown={(e) => {
+              if (e.key === "ArrowRight") onSeekCommitMs(Math.min(durationMs, positionMs + 5000));
+              if (e.key === "ArrowLeft") onSeekCommitMs(Math.max(0, positionMs - 5000));
+            }}
+          >
+            <div class="m3-seek-fill" style={`width: ${(progressRatio * 100).toFixed(2)}%;`}></div>
+            <span class="m3-seek-thumb" style={`left: ${(progressRatio * 100).toFixed(2)}%;`}></span>
+          </div>
+        {:else}
+          <button
+            type="button"
+            class="wave-track"
+            aria-label="Seek position"
+            onclick={handleWaveClick}
+          >
+            {#each waveBars as h, idx (idx)}
+              {@const barPos = (idx + 0.5) / waveBars.length}
+              <span
+                class="wave-bar"
+                class:played={barPos <= progressRatio}
+                style={`transform: scaleY(${h.toFixed(3)});`}
+              ></span>
+            {/each}
+          </button>
+        {/if}
 
         <div class="wave-times">
           <span>{formatMs(positionMs)}</span>
@@ -217,7 +247,7 @@
           </svg>
         </button>
 
-        <button type="button" class="glass-play-pill" onclick={onTogglePlay}>
+        <button type="button" class="glass-play-pill" class:playing={isPlaying} onclick={onTogglePlay}>
           {#if isPlaying}
             <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
               <path d="M7 5h3.5v14H7zm6.5 0H17v14h-3.5z" />
@@ -316,7 +346,7 @@
       <!-- Subtle Monochrome Frosted Spectrum Strip -->
       <div class="spectrum-strip" aria-hidden="true">
         {#each eqBars as val, idx (idx)}
-          <span class="spec-bar" style={`height: ${Math.round(val * 100)}%;`}></span>
+          <span class="spec-bar" style={`transform: scaleY(${val.toFixed(3)});`}></span>
         {/each}
       </div>
     </div>
@@ -465,10 +495,13 @@
 
   .wave-bar {
     width: 100%;
+    height: 100%;
     min-height: 5px;
     border-radius: 999px;
     background: var(--slider-track);
-    transition: background 0.14s ease, height 0.1s ease-out;
+    transform-origin: center;
+    will-change: transform;
+    transition: background 0.14s ease;
   }
 
   .wave-bar.played {
@@ -576,10 +609,12 @@
   }
 
   .spec-bar {
+    height: 100%;
     border-radius: 999px;
     background: var(--text-primary);
     min-height: 3px;
-    transition: height 0.08s ease-out;
+    transform-origin: bottom;
+    will-change: transform;
   }
 
   .np-volume-row {
@@ -591,6 +626,81 @@
     background: var(--bg-glass-pill);
     border: 1px solid var(--glass-border);
     max-width: 280px;
+  }
+
+  /* Material 3 Expressive (SOLID_EXPRESSIVE) overrides matching Sonido-Mobile */
+  .np-root.solid-mode .np-glass-card {
+    border-radius: 34px;
+    border-color: var(--glass-border-strong);
+    box-shadow: none;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
+  .np-root.solid-mode .np-art-frame {
+    border-radius: 26px;
+    border: none;
+    box-shadow: none;
+  }
+
+  .np-root.solid-mode .glass-chip,
+  .np-root.solid-mode .np-lyric-pill,
+  .np-root.solid-mode .glass-circle,
+  .np-root.solid-mode .glass-pill-btn,
+  .np-root.solid-mode .np-volume-row {
+    background: var(--bg-glass-pill);
+    border-color: var(--glass-border);
+    box-shadow: none;
+  }
+
+  .np-root.solid-mode .glass-circle.active {
+    background: var(--accent);
+    color: var(--accent-contrast);
+  }
+
+  .np-root.solid-mode .glass-play-pill {
+    border-radius: 999px;
+    height: 52px;
+    padding: 0 30px;
+    box-shadow: none;
+    transition: border-radius 0.22s var(--spring-expressive), transform 0.14s var(--spring-expressive);
+  }
+
+  .np-root.solid-mode .glass-play-pill.playing {
+    border-radius: 18px;
+  }
+
+  .m3-seek-track {
+    position: relative;
+    width: 100%;
+    height: 14px;
+    margin: 15px 0;
+    border-radius: 999px;
+    background: var(--slider-track);
+    cursor: pointer;
+    overflow: visible;
+  }
+
+  .m3-seek-fill {
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    border-radius: 999px;
+    background: var(--slider-fill);
+    pointer-events: none;
+  }
+
+  .m3-seek-thumb {
+    position: absolute;
+    top: 50%;
+    width: 6px;
+    height: 26px;
+    border-radius: 999px;
+    background: var(--text-primary);
+    transform: translate(-50%, -50%);
+    pointer-events: none;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
   }
 
   .np-vol-btn {
