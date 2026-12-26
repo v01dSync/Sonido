@@ -2,17 +2,13 @@
 
 ## Latest Release
 
-### Dual UI Styles: Liquid Glass & Material 3 Expressive
-- Added **both** UI styles inspired by `Sonido-Mobile` with **4 complete palettes** (**Dark / Light × Liquid Glass / Material 3**), keeping **Liquid Glass** as the default and preserving 100% of existing features.
-- Added optical upper-left specular rim highlights in **Liquid Glass** mode and matte tonal, zero-blur surfaces (warm ochre Light / olive-lime Dark) in **Material 3** mode.
-- Added **`Liquid Glass` | `Material 3`** segmented toggle in **Settings** plus an instant **`Glass` / `M3`** quick switch in the topbar.
-- Updated **Now Playing** (album-tinted backdrop, Material 3 thick pill seekbar with vertical scrubber thumb, and squircle Play/Pause morph), **Home** (quick-access capsules), and **AutoEQ** (gold / warm ochre / olive-lime graph tokens).
-
-### Performance & Reliability Optimizations
-- Switched Now Playing waveform and spectrum bars to GPU-composited `scaleY` transforms (eliminating 60 Hz layout reflows) and skipped background Gaussian blur in **Material 3** mode.
-- Added async image decoding and lazy loading across search/artwork lists plus `content-visibility: auto` on lyric lines.
-- Improved lossless FLAC buffering (512 KB initial pre-buffer, continuous HTTP streaming `GET`, 10 s ring buffer), fixed unbuffered seek/lyric-click freezes (`WouldBlock` + 600 ms timeout + rollback), and isolated manual lyrics provider cache from `Auto`.
+### Full-Screen Now Playing Stage & Smoothness Overhaul
+- Replaced **Now Playing** with a full-screen **Artist Backdrop Stage** featuring high-res artist portraits (HD YouTube Music banner / Deezer `picture_xl` with crisp album cover fallback), mirrored top/bottom gradient spectrum bars, and 3 audio-reactive organic halo rings.
+- Added right-aligned oversized synced lyrics with a **GPU-composited gliding viewport** (`translate3d`), vertical fade mask, and instant snap on track change (eliminating popping and scroll stutter).
+- Added left vertical **Volume** slider, **Fullscreen** toggle, exit `X` / `Esc`, bottom-left readability scrim, and **2.6 s auto-hiding controls** on mouse idle.
+- Eliminated 60 Hz canvas and seekbar layout reflows (`ResizeObserver` geometry cache, cached gradient, batched spectrum path fill, precomputed ring tables, GPU `scaleX`/`translate3d` seekbar), scoped `will-change` off inactive lyric lines, and lightened live backdrop blurs.
+- Fixed gapless/crossfade early lyrics start with a sample-accurate frame-boundary transition clock (`PendingTransition`).
 
 ## Previous Updates
+- Dual UI Styles (**Liquid Glass** default + **Material 3 Expressive** across 4 palettes), quick topbar switch, GPU `scaleY` visualizer optimizations, smooth lossless FLAC streaming with fail-fast unbuffered seek fix, and isolated manual lyrics cache.
 - Optional BYOK Lossless Audio (`/stream/lossless` FLAC & `/stream/aac` 320 kbps fallback, DPAPI-encrypted key, live quota bar, Preferred Audio Quality dropdown defaulting to **Highest Available**, gated `Muzo` lyrics option, offline lyrics priority **Syllable → Word → Line → Plain**, and LastWave syllable sync).
-- Gapless Playback (ON by default), Equal-Power S-curve Crossfade (`1.0s–12.0s`), Loudness Normalization (`-16` / `-14` / `-11 dB`), and instant/prefetched lyrics switching with transition race fix.

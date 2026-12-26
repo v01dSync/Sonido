@@ -243,6 +243,12 @@ export interface TrackTransitionEvent {
   snapshot: PlaybackSnapshot;
 }
 
+export interface ArtistArtEvent {
+  artist: string;
+  trackId: string;
+  url: string | null;
+}
+
 export interface MuzoStatus {
   enabled: boolean;
   hasKey: boolean;

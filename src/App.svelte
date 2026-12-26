@@ -25,6 +25,7 @@
     downloadTrack,
     fetchLyrics,
     getAccountsLibrary,
+    getArtistArt,
     getAudioDevices,
     getAutoplayRecommendations,
     getCurrentLyrics,
@@ -122,6 +123,7 @@
     TrackInfo,
     TrackTransitionEvent,
     AppUpdateState,
+    ArtistArtEvent,
   } from "./lib/types";
 
   type NavTab = "home" | "discover" | "stage" | "queue" | "lyrics" | "settings";
@@ -359,6 +361,9 @@
   let cinemaClock = $state(true);
   let cinemaOled = $state(false);
   let monitors = $state<MonitorInfo[]>([]);
+  let artistArtUrl = $state<string | null>(null);
+  let artistArtForTrackId: string | null = null;
+  let stageFullscreen = $state(false);
   let palette = $state<ColorPalette>({
     primary: [0.96, 0.96, 0.97],
     secondary: [0.82, 0.82, 0.84],
@@ -805,6 +810,15 @@
       lyrics = null;
       lastScrolledLine = -1;
       lastLyricsTrackId = null;
+    }
+    if (artistArtForTrackId !== track.id) {
+      artistArtUrl = null;
+      artistArtForTrackId = track.id;
+      void getArtistArt(track)
+        .then((u) => {
+          if (currentTrack?.id === track.id && u) artistArtUrl = u;
+        })
+        .catch(() => {});
     }
     isPlaying = false;
     isStopped = false;
@@ -1488,6 +1502,28 @@
     }
   }
 
+  async function toggleStageFullscreen() {
+    const next = !stageFullscreen;
+    stageFullscreen = next;
+    try {
+      await getCurrentWebviewWindow().setFullscreen(next);
+    } catch {
+      stageFullscreen = false;
+    }
+  }
+
+  async function exitNowPlayingStage() {
+    activeTab = "home";
+    if (stageFullscreen) {
+      stageFullscreen = false;
+      try {
+        await getCurrentWebviewWindow().setFullscreen(false);
+      } catch {
+        // ignore non-fatal
+      }
+    }
+  }
+
   function openCinemaStage(theme?: CinemaTheme) {
     if (theme) cinemaTheme = theme;
     cinemaOpen = true;
@@ -1872,6 +1908,13 @@
     const unlistenPalettePromise = listen<ColorPalette>("sonido://palette", (event) => {
       palette = event.payload;
     });
+    const unlistenArtistArtPromise = listen<ArtistArtEvent>("sonido://artist-art", (event) => {
+      if (currentTrack && event.payload.trackId !== currentTrack.id) {
+        return;
+      }
+      artistArtForTrackId = event.payload.trackId;
+      artistArtUrl = event.payload.url;
+    });
     const unlistenLyricsPromise = listen<LyricsTrack>("sonido://lyrics", (event) => {
       if (currentTrack && event.payload.trackId !== currentTrack.id) {
         // Buffer lyrics that arrive slightly ahead of sonido://track-transition
@@ -2084,6 +2127,11 @@
         dismissWhatsNewModal();
         return;
       }
+      if (e.code === "Escape" && activeTab === "stage") {
+        e.preventDefault();
+        void exitNowPlayingStage();
+        return;
+      }
       if (e.code === "Escape" && cinemaOpen) {
         e.preventDefault();
         exitCinemaStage();
@@ -2155,6 +2203,7 @@
       unlistenPromise.then((u) => u());
       unlistenDropPromise.then((u) => u());
       unlistenPalettePromise.then((u) => u());
+      unlistenArtistArtPromise.then((u) => u());
       unlistenLyricsPromise.then((u) => u());
       unlistenLyricsCfgPromise.then((u) => u());
       unlistenMonitorsPromise.then((u) => u());
@@ -2215,11 +2264,61 @@
       onExit={exitCinemaStage}
     />
   </div>
+{:else if activeTab === "stage"}
+  <div class="cinema-shell">
+    <NowPlayingView
+      {currentTrack}
+      coverUrl={coverFor(currentTrack) ?? sonidoLogo}
+      {artistArtUrl}
+      {sonidoLogo}
+      {palette}
+      {isPlaying}
+      {isBuffering}
+      positionMs={smoothPosMs}
+      {durationMs}
+      {sampleRate}
+      {audioQuality}
+      {subBass}
+      {bass}
+      {mid}
+      {high}
+      {beat}
+      {spectrum}
+      lyrics={activeDisplayLyrics}
+      activeLyricText={activeLyricIndex >= 0 ? (activeDisplayLyrics?.lines[activeLyricIndex]?.text ?? "") : ""}
+      offsetMs={lyricsConfig.offsetMs}
+      {lowEndMode}
+      {uiStyle}
+      paused={!uiVisible || !uiFocused}
+      isFullscreen={stageFullscreen}
+      {shuffleEnabled}
+      {repeatMode}
+      {autoQueueEnabled}
+      onTogglePlay={handleTogglePlay}
+      onPrev={handlePrev}
+      onNext={handleNext}
+      onStop={handleStop}
+      onToggleShuffle={() => toggleShuffle()}
+      onCycleRepeat={handleCycleRepeat}
+      onToggleAutoQueue={toggleAutoQueue}
+      onSeekCommitMs={handleSeekCommitMs}
+      {volume}
+      onVolumeChange={setAppVolume}
+      onOffsetDelta={(delta) => updateLyricsConfig({ offsetMs: lyricsConfig.offsetMs + delta })}
+      onOpenLyrics={() => {
+        if (stageFullscreen) void toggleStageFullscreen();
+        activeTab = "lyrics";
+      }}
+      onOpenCinemaStage={() => openCinemaStage()}
+      onToggleFullscreen={toggleStageFullscreen}
+      onExit={exitNowPlayingStage}
+      {formatMs}
+    />
+  </div>
 {:else}
 <div
   class="app-shell"
   class:drop-active={isDraggingOver}
-  class:hide-dock={activeTab === "stage"}
   style={`--art-1: ${palette.hexes[0] ?? "#f5f5f7"}; --art-2: ${palette.hexes[1] ?? "#d1d1d6"}`}
 >
   {#if customBg?.mediaType === "video"}
@@ -2619,7 +2718,6 @@
         <button
           type="button"
           class="nav-item"
-          class:active={activeTab === "stage"}
           onclick={() => { activeTab = "stage"; closePopovers(); }}
           title="Now Playing"
           aria-label="Now Playing"
@@ -2917,45 +3015,6 @@
             </ul>
           {/if}
         </div>
-      {:else if activeTab === "stage"}
-        <NowPlayingView
-          {currentTrack}
-          coverUrl={coverFor(currentTrack) ?? sonidoLogo}
-          {sonidoLogo}
-          {palette}
-          {isPlaying}
-          {isBuffering}
-          {positionMs}
-          {durationMs}
-          {sampleRate}
-          {audioQuality}
-          {subBass}
-          {bass}
-          {mid}
-          {high}
-          {beat}
-          {spectrum}
-          lyrics={activeDisplayLyrics}
-          activeLyricText={activeLyricIndex >= 0 ? (activeDisplayLyrics?.lines[activeLyricIndex]?.text ?? "") : ""}
-          {lowEndMode}
-          {uiStyle}
-          {shuffleEnabled}
-          {repeatMode}
-          {autoQueueEnabled}
-          onTogglePlay={handleTogglePlay}
-          onPrev={handlePrev}
-          onNext={handleNext}
-          onStop={handleStop}
-          onToggleShuffle={() => toggleShuffle()}
-          onCycleRepeat={handleCycleRepeat}
-          onToggleAutoQueue={toggleAutoQueue}
-          onSeekCommitMs={handleSeekCommitMs}
-          {volume}
-          onVolumeChange={setAppVolume}
-          onOpenLyrics={() => (activeTab = "lyrics")}
-          onOpenCinemaStage={() => openCinemaStage()}
-          {formatMs}
-        />
       {:else if activeTab === "queue"}
         <QueueView
           {queue}
@@ -3213,7 +3272,6 @@
     </main>
   </div>
 
-  {#if activeTab !== "stage"}
   <!-- Screen 1 Inspired Floating Frosted Pill Player Dock -->
   <footer class="floating-dock">
     <div class="seek-row">
@@ -3357,7 +3415,6 @@
       </div>
     </div>
   </footer>
-  {/if}
 </div>
 {/if}
 
@@ -3427,10 +3484,6 @@
     background: var(--bg-base);
     color: var(--text-primary);
     overflow: hidden;
-  }
-
-  .app-shell.hide-dock {
-    grid-template-rows: 64px 1fr;
   }
 
   .ambient-backdrop {

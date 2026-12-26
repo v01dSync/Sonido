@@ -260,6 +260,10 @@ export function getCurrentPalette(): Promise<ColorPalette> {
   return invoke<ColorPalette>("get_current_palette");
 }
 
+export function getArtistArt(track: TrackInfo): Promise<string | null> {
+  return invoke<string | null>("get_artist_art", { track });
+}
+
 export function getAudioDevices(): Promise<AudioDeviceInfo[]> {
   return invoke<AudioDeviceInfo[]>("get_audio_devices");
 }

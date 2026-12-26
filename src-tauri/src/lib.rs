@@ -32,6 +32,7 @@ use sources::puller::{
     resolve_audio_stream, resolve_audio_stream_with_options, resolve_video_id, ResolvedStream,
 };
 use sources::search::search_music;
+use visuals::artist_art::{ArtistArtCache, ArtistArtEvent};
 use visuals::background::{
     build_background_response, clear_custom_background as remove_custom_bg_files,
     load_custom_background, save_custom_background as copy_custom_bg_file, CustomBackgroundInfo,
@@ -53,6 +54,7 @@ pub struct AppState {
     pub cache: Arc<AudioCacheManager>,
     pub lyrics_cache: Arc<LyricsCacheManager>,
     pub palette_cache: Arc<PaletteCache>,
+    pub artist_art_cache: Arc<ArtistArtCache>,
     pub current_palette: Arc<Mutex<ColorPalette>>,
     pub current_lyrics: Arc<Mutex<Option<LyricsTrack>>>,
     pub glow_config: Arc<Mutex<GlowConfig>>,
@@ -102,6 +104,41 @@ fn spawn_palette_refresh(app: AppHandle, state: &AppState, track: TrackInfo) {
         }
         let _ = app.emit("sonido://palette", &palette);
     });
+}
+
+fn spawn_artist_art_refresh(app: AppHandle, state: &AppState, track: TrackInfo) {
+    let artist = track.artist.clone();
+    let track_id = track.id.clone();
+    if let Some(cached) = state.artist_art_cache.get_cached(&artist) {
+        let _ = app.emit(
+            "sonido://artist-art",
+            &ArtistArtEvent {
+                artist,
+                track_id,
+                url: Some(cached),
+            },
+        );
+        return;
+    }
+
+    let http = state.http.clone();
+    let cache = Arc::clone(&state.artist_art_cache);
+    tauri::async_runtime::spawn(async move {
+        let url = cache.resolve_for_track(&http, &track).await;
+        let _ = app.emit(
+            "sonido://artist-art",
+            &ArtistArtEvent {
+                artist,
+                track_id,
+                url,
+            },
+        );
+    });
+}
+
+#[tauri::command]
+async fn get_artist_art(state: State<'_, AppState>, track: TrackInfo) -> Result<Option<String>, String> {
+    Ok(state.artist_art_cache.resolve_for_track(&state.http, &track).await)
 }
 
 fn spawn_lyrics_refresh(app: AppHandle, state: &AppState, track: TrackInfo) {
@@ -1123,6 +1160,7 @@ async fn play_track(
         let fresh_meta = read_track_metadata(&pb)?;
         let loudness_db = read_track_loudness_db(&pb);
         spawn_palette_refresh(app.clone(), &state, fresh_meta.clone());
+        spawn_artist_art_refresh(app.clone(), &state, fresh_meta.clone());
         spawn_lyrics_refresh(app, &state, fresh_meta.clone());
         state.media.update_metadata(&fresh_meta);
         state.discord.update_metadata(&fresh_meta);
@@ -1148,6 +1186,7 @@ async fn play_track(
             .get_cached_loudness(&dl_key)
             .or_else(|| read_track_loudness_db(&cached_path));
         spawn_palette_refresh(app.clone(), &state, track.clone());
+        spawn_artist_art_refresh(app.clone(), &state, track.clone());
         spawn_lyrics_refresh(app, &state, track.clone());
         state.media.update_metadata(&track);
         state.discord.update_metadata(&track);
@@ -1183,6 +1222,7 @@ async fn play_track(
             .get_cached_loudness(&video_id)
             .or_else(|| read_track_loudness_db(&cached_path));
         spawn_palette_refresh(app.clone(), &state, track.clone());
+        spawn_artist_art_refresh(app.clone(), &state, track.clone());
         spawn_lyrics_refresh(app, &state, track.clone());
         state.media.update_metadata(&track);
         state.discord.update_metadata(&track);
@@ -1653,6 +1693,7 @@ pub fn run() {
                 .unwrap_or_else(|_| std::env::temp_dir().join("Sonido"));
             let cache_dir = app_data.join("cache").join("audio");
             let lyrics_cache_dir = app_data.join("cache").join("lyrics");
+            let artists_cache_dir = app_data.join("cache").join("artists");
             let eq_config_path = app_data.join("eq_config.json");
             let playback_config_path = app_data.join("playback_config.json");
             let bg_dir = app_data.join("backgrounds");
@@ -1699,6 +1740,7 @@ pub fn run() {
                     st.discord
                         .update_playback(event.snapshot.is_playing, event.snapshot.position_ms);
                     spawn_palette_refresh(transition_app.clone(), &st, event.track.clone());
+                    spawn_artist_art_refresh(transition_app.clone(), &st, event.track.clone());
                     spawn_lyrics_refresh(transition_app.clone(), &st, event.track.clone());
                 }
             });
@@ -1725,6 +1767,7 @@ pub fn run() {
                 cache,
                 lyrics_cache: Arc::new(LyricsCacheManager::new(lyrics_cache_dir)),
                 palette_cache: Arc::new(PaletteCache::new()),
+                artist_art_cache: Arc::new(ArtistArtCache::new(artists_cache_dir)),
                 current_palette: Arc::new(Mutex::new(ColorPalette::default())),
                 current_lyrics: Arc::new(Mutex::new(None)),
                 glow_config: Arc::new(Mutex::new(GlowConfig::default())),
@@ -1831,6 +1874,7 @@ pub fn run() {
             subscribe_glow_frames,
             subscribe_lyrics_frames,
             get_current_palette,
+            get_artist_art,
             get_current_lyrics,
             fetch_lyrics,
             prefetch_lyrics,
