@@ -33,7 +33,7 @@ use crate::models::{
     AudioDeviceInfo, AudioFrame, PlaybackConfig, PlaybackSnapshot, TrackInfo, TrackTransitionEvent,
 };
 
-const RING_SECONDS: usize = 10;
+const RING_SECONDS: usize = 4;
 const FFT_RING_SAMPLES: usize = 16384;
 const LOUDNESS_REF_DB: f32 = -14.0;
 const MIN_CROSSFADE_TRACK_MS: u64 = 10_000;
@@ -277,6 +277,7 @@ pub struct SharedAudioState {
     pub current_track: Mutex<Option<TrackInfo>>,
     pub current_track_id: Mutex<Option<String>>,
     pub track_seq: AtomicU64,
+    pub rb_epoch: AtomicU64,
     pub ui_focused: AtomicBool,
     pub ui_visible: AtomicBool,
     pub playback_error: Mutex<Option<String>>,
@@ -328,9 +329,35 @@ impl SharedAudioState {
     }
 }
 
+struct PendingTransition {
+    epoch: u64,
+    trigger_frame: u64,
+    start_offset_ms: u64,
+    track: TrackInfo,
+    quality: String,
+}
+
+#[inline]
+fn apply_transition_clock(
+    tr: &PendingTransition,
+    total_frames_consumed: u64,
+    shared: &SharedAudioState,
+) {
+    let overshoot = total_frames_consumed.saturating_sub(tr.trigger_frame);
+    shared.seek_base_ms.store(tr.start_offset_ms, Ordering::Relaxed);
+    shared.frames_played.store(overshoot, Ordering::Relaxed);
+    shared.duration_ms.store(tr.track.duration_ms, Ordering::Relaxed);
+    shared.decoder_finished.store(false, Ordering::Relaxed);
+}
+
 struct OutputPipe {
     active_cons: HeapCons<f32>,
-    swap_cons: HeapCons<HeapCons<f32>>,
+    swap_cons: HeapCons<(u64, HeapCons<f32>)>,
+    current_epoch: u64,
+    total_frames_consumed: u64,
+    pending_trans_cons: HeapCons<PendingTransition>,
+    next_transition: Option<PendingTransition>,
+    ready_trans_prod: HeapProd<PendingTransition>,
     fft_prod: HeapProd<f32>,
     dsp: EqProcessor,
     eq_swap_cons: HeapCons<EqRuntimeParams>,
@@ -380,6 +407,7 @@ impl AudioEngine {
             current_track: Mutex::new(None),
             current_track_id: Mutex::new(None),
             track_seq: AtomicU64::new(0),
+            rb_epoch: AtomicU64::new(0),
             ui_focused: AtomicBool::new(true),
             ui_visible: AtomicBool::new(true),
             playback_error: Mutex::new(None),
@@ -390,8 +418,14 @@ impl AudioEngine {
             playback_config: Mutex::new(PlaybackConfig::default()),
         });
 
-        let swap_rb = HeapRb::<HeapCons<f32>>::new(8);
+        let swap_rb = HeapRb::<(u64, HeapCons<f32>)>::new(8);
         let (swap_prod, swap_cons) = swap_rb.split();
+
+        let pending_trans_rb = HeapRb::<PendingTransition>::new(16);
+        let (pending_trans_prod, pending_trans_cons) = pending_trans_rb.split();
+
+        let ready_trans_rb = HeapRb::<PendingTransition>::new(16);
+        let (ready_trans_prod, ready_trans_cons) = ready_trans_rb.split();
 
         let fft_rb = HeapRb::<f32>::new(FFT_RING_SAMPLES);
         let (fft_prod, fft_cons) = fft_rb.split();
@@ -406,6 +440,11 @@ impl AudioEngine {
         let pipe = Arc::new(Mutex::new(OutputPipe {
             active_cons: init_cons,
             swap_cons,
+            current_epoch: 0,
+            total_frames_consumed: 0,
+            pending_trans_cons,
+            next_transition: None,
+            ready_trans_prod,
             fft_prod,
             dsp: EqProcessor::new(initial_eq),
             eq_swap_cons,
@@ -417,7 +456,15 @@ impl AudioEngine {
         let decoder_shared = Arc::clone(&shared);
         thread::Builder::new()
             .name(String::from("sonido-audio-decoder"))
-            .spawn(move || decoder_thread_loop(cmd_rx, decoder_shared, swap_prod, sample_rate))
+            .spawn(move || {
+                decoder_thread_loop(
+                    cmd_rx,
+                    decoder_shared,
+                    swap_prod,
+                    pending_trans_prod,
+                    sample_rate,
+                )
+            })
             .map_err(|e| format!("Failed to spawn decoder thread: {e}"))?;
 
         let channel_slot: Arc<Mutex<Option<Channel<AudioFrame>>>> = Arc::new(Mutex::new(None));
@@ -433,6 +480,7 @@ impl AudioEngine {
             .spawn(move || {
                 fft_broadcaster_loop(
                     fft_cons,
+                    ready_trans_cons,
                     fft_shared,
                     fft_channel_slot,
                     fft_glow_slot,
@@ -904,8 +952,17 @@ where
                     return;
                 };
 
-                while let Some(new_cons) = p.swap_cons.try_pop() {
+                while let Some((new_epoch, new_cons)) = p.swap_cons.try_pop() {
                     p.active_cons = new_cons;
+                    p.current_epoch = new_epoch;
+                    p.total_frames_consumed = 0;
+                    p.next_transition = None;
+                    while let Some(stale) = p.pending_trans_cons.try_pop() {
+                        if stale.epoch == new_epoch {
+                            p.next_transition = Some(stale);
+                            break;
+                        }
+                    }
                     p.dsp.reset_states();
                 }
 
@@ -963,9 +1020,45 @@ where
                 }
 
                 if frames_consumed > 0 {
-                    shared
-                        .frames_played
-                        .fetch_add(frames_consumed, Ordering::Relaxed);
+                    // Advance monotonic ring-buffer frame counter and flip track clock at the
+                    // exact sample boundary where gapless/crossfade Track 2 hits the speakers.
+                    if p.next_transition.is_none() {
+                        while let Some(cand) = p.pending_trans_cons.try_pop() {
+                            if cand.epoch == p.current_epoch {
+                                p.next_transition = Some(cand);
+                                break;
+                            }
+                        }
+                    }
+                    p.total_frames_consumed =
+                        p.total_frames_consumed.saturating_add(frames_consumed);
+                    let mut triggered_now = false;
+                    while let Some(ref tr_ref) = p.next_transition {
+                        if tr_ref.epoch < p.current_epoch {
+                            p.next_transition = None;
+                            continue;
+                        }
+                        if p.total_frames_consumed >= tr_ref.trigger_frame {
+                            if let Some(tr) = p.next_transition.take() {
+                                apply_transition_clock(&tr, p.total_frames_consumed, &shared);
+                                let _ = p.ready_trans_prod.try_push(tr);
+                                triggered_now = true;
+                            }
+                            while let Some(cand) = p.pending_trans_cons.try_pop() {
+                                if cand.epoch == p.current_epoch {
+                                    p.next_transition = Some(cand);
+                                    break;
+                                }
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    if !triggered_now {
+                        shared
+                            .frames_played
+                            .fetch_add(frames_consumed, Ordering::Relaxed);
+                    }
                 } else if shared.decoder_finished.load(Ordering::Relaxed)
                     && p.active_cons.occupied_len() < 2
                 {
@@ -1415,11 +1508,17 @@ fn open_media_source(
 
 fn fresh_ring_buffer(
     sample_rate: u32,
-    swap_prod: &mut HeapProd<HeapCons<f32>>,
+    swap_prod: &mut HeapProd<(u64, HeapCons<f32>)>,
+    shared: &SharedAudioState,
+    current_epoch: &mut u64,
+    total_frames_pushed: &mut u64,
 ) -> HeapProd<f32> {
+    let next_epoch = shared.rb_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    *current_epoch = next_epoch;
+    *total_frames_pushed = 0;
     let rb = HeapRb::<f32>::new(sample_rate as usize * 2 * RING_SECONDS);
     let (prod, cons) = rb.split();
-    let _ = swap_prod.try_push(cons);
+    let _ = swap_prod.try_push((next_epoch, cons));
     prod
 }
 
@@ -1433,6 +1532,10 @@ fn promote_queued_source(
     active_loudness_db: &mut Option<f32>,
     source: &mut ActiveSource,
     next_frames_already_decoded: u64,
+    current_epoch: u64,
+    total_frames_pushed: u64,
+    out_sample_rate: u32,
+    pending_trans_prod: &mut HeapProd<PendingTransition>,
 ) {
     let cfg = shared
         .playback_config
@@ -1450,34 +1553,43 @@ fn promote_queued_source(
         cfg.loudness_target_db,
     );
 
-    shared.duration_ms.store(next.track.duration_ms, Ordering::Relaxed);
-    shared.frames_played.store(0, Ordering::Relaxed);
-    shared.seek_base_ms.store(0, Ordering::Relaxed);
-    shared.decoder_finished.store(false, Ordering::Relaxed);
-    if let Ok(mut guard) = shared.audio_quality.lock() {
-        *guard = Some(next.quality);
-    }
-    shared.set_current_track_meta(Some(next.track));
-    if let Ok(mut guard) = shared.playback_error.lock() {
-        *guard = None;
-    }
+    // Do NOT reset shared.frames_played / seek_base_ms or emit track-transition yet!
+    // Up to RING_SECONDS of the previous track are still sitting unplayed in the ring buffer.
+    // The real-time audio callback will flip the clock and hand this off to fft_broadcaster_loop
+    // at the exact output frame boundary where Track 2 hits the speakers.
+    let start_offset_ms =
+        next_frames_already_decoded.saturating_mul(1000) / out_sample_rate.max(1) as u64;
+    let _ = pending_trans_prod.try_push(PendingTransition {
+        epoch: current_epoch,
+        trigger_frame: total_frames_pushed,
+        start_offset_ms,
+        track,
+        quality: next.quality,
+    });
     *source = ActiveSource::File(next.fs);
     shared.has_source.store(true, Ordering::Relaxed);
-    let snapshot = shared.snapshot();
-    emit_track_transition(TrackTransitionEvent { track, snapshot });
 }
 
 fn decoder_thread_loop(
     cmd_rx: mpsc::Receiver<EngineCommand>,
     shared: Arc<SharedAudioState>,
-    mut swap_prod: HeapProd<HeapCons<f32>>,
+    mut swap_prod: HeapProd<(u64, HeapCons<f32>)>,
+    mut pending_trans_prod: HeapProd<PendingTransition>,
     _initial_sample_rate: u32,
 ) {
     win_rt::boost_decoder_thread();
     let mut source = ActiveSource::None;
     let mut queued_next: Option<QueuedSource> = None;
     let mut current_sr = shared.sample_rate.load(Ordering::Relaxed).max(1);
-    let mut rb_prod = fresh_ring_buffer(current_sr, &mut swap_prod);
+    let mut current_epoch: u64 = 0;
+    let mut total_frames_pushed: u64 = 0;
+    let mut rb_prod = fresh_ring_buffer(
+        current_sr,
+        &mut swap_prod,
+        &shared,
+        &mut current_epoch,
+        &mut total_frames_pushed,
+    );
     let mut active_sample_buf: Option<SampleBuffer<f32>> = None;
     let mut next_sample_buf: Option<SampleBuffer<f32>> = None;
     let mut resampled_scratch = Vec::<f32>::with_capacity(4096);
@@ -1582,7 +1694,7 @@ fn decoder_thread_loop(
                             if let Ok(mut guard) = shared.playback_error.lock() {
                                 *guard = None;
                             }
-                            rb_prod = fresh_ring_buffer(out_sample_rate, &mut swap_prod);
+                            rb_prod = fresh_ring_buffer(out_sample_rate, &mut swap_prod, &shared, &mut current_epoch, &mut total_frames_pushed);
                             active_sample_buf = None;
                             next_sample_buf = None;
                             source = ActiveSource::File(Box::new(file_state));
@@ -1651,7 +1763,7 @@ fn decoder_thread_loop(
                             if let Ok(mut guard) = shared.playback_error.lock() {
                                 *guard = None;
                             }
-                            rb_prod = fresh_ring_buffer(out_sample_rate, &mut swap_prod);
+                            rb_prod = fresh_ring_buffer(out_sample_rate, &mut swap_prod, &shared, &mut current_epoch, &mut total_frames_pushed);
                             active_sample_buf = None;
                             next_sample_buf = None;
                             source = ActiveSource::File(Box::new(file_state));
@@ -1779,7 +1891,7 @@ fn decoder_thread_loop(
                     if let Ok(mut guard) = shared.playback_error.lock() {
                         *guard = None;
                     }
-                    rb_prod = fresh_ring_buffer(out_sample_rate, &mut swap_prod);
+                    rb_prod = fresh_ring_buffer(out_sample_rate, &mut swap_prod, &shared, &mut current_epoch, &mut total_frames_pushed);
                     source = ActiveSource::Demo(DemoSynthState {
                         sample_idx: 0,
                         total_samples,
@@ -1847,7 +1959,7 @@ fn decoder_thread_loop(
                                 shared.frames_played.store(0, Ordering::Relaxed);
                                 shared.seek_base_ms.store(final_ms, Ordering::Relaxed);
                                 shared.decoder_finished.store(false, Ordering::Relaxed);
-                                rb_prod = fresh_ring_buffer(out_sample_rate, &mut swap_prod);
+                                rb_prod = fresh_ring_buffer(out_sample_rate, &mut swap_prod, &shared, &mut current_epoch, &mut total_frames_pushed);
                             } else {
                                 seek_res = Err(String::from("Seek is not ready for this stream yet"));
                             }
@@ -1858,7 +1970,7 @@ fn decoder_thread_loop(
                             shared.frames_played.store(0, Ordering::Relaxed);
                             shared.seek_base_ms.store(final_ms, Ordering::Relaxed);
                             shared.decoder_finished.store(false, Ordering::Relaxed);
-                            rb_prod = fresh_ring_buffer(out_sample_rate, &mut swap_prod);
+                            rb_prod = fresh_ring_buffer(out_sample_rate, &mut swap_prod, &shared, &mut current_epoch, &mut total_frames_pushed);
                         }
                         ActiveSource::None => {}
                     }
@@ -1885,7 +1997,7 @@ fn decoder_thread_loop(
                     if let Ok(mut guard) = shared.audio_quality.lock() {
                         *guard = None;
                     }
-                    rb_prod = fresh_ring_buffer(out_sample_rate, &mut swap_prod);
+                    rb_prod = fresh_ring_buffer(out_sample_rate, &mut swap_prod, &shared, &mut current_epoch, &mut total_frames_pushed);
                     continue;
                 }
             }
@@ -1958,6 +2070,7 @@ fn decoder_thread_loop(
 
                 if produced > 0 {
                     let pushed = rb_prod.push_slice(&chunk[..produced]);
+                    total_frames_pushed = total_frames_pushed.saturating_add((pushed / 2) as u64);
                     if pushed < produced {
                         thread::sleep(Duration::from_millis(5));
                     }
@@ -2026,7 +2139,8 @@ fn decoder_thread_loop(
                     next_frames_decoded = next_frames_decoded.saturating_add(n_frames as u64);
 
                     if !mix_chunk.is_empty() {
-                        let _ = rb_prod.push_slice(&mix_chunk);
+                        let pushed = rb_prod.push_slice(&mix_chunk);
+                        total_frames_pushed = total_frames_pushed.saturating_add((pushed / 2) as u64);
                     }
 
                     // Let the incoming track complete its full S-curve fade-in even if the
@@ -2049,6 +2163,10 @@ fn decoder_thread_loop(
                                 &mut active_loudness_db,
                                 &mut source,
                                 started_frames,
+                                current_epoch,
+                                total_frames_pushed,
+                                out_sample_rate,
+                                &mut pending_trans_prod,
                             );
                         }
                     }
@@ -2080,7 +2198,8 @@ fn decoder_thread_loop(
                     } else {
                         active_gain = target_active_gain;
                     }
-                    let _ = rb_prod.push_slice(&active_chunk);
+                    let pushed = rb_prod.push_slice(&active_chunk);
+                    total_frames_pushed = total_frames_pushed.saturating_add((pushed / 2) as u64);
                     active_frames_decoded = active_frames_decoded.saturating_add(frames_read as u64);
                 }
 
@@ -2100,6 +2219,10 @@ fn decoder_thread_loop(
                                 &mut active_loudness_db,
                                 &mut source,
                                 0,
+                                current_epoch,
+                                total_frames_pushed,
+                                out_sample_rate,
+                                &mut pending_trans_prod,
                             );
                         }
                     } else {
@@ -2448,6 +2571,58 @@ mod tests {
     }
 
     #[test]
+    fn applies_sample_accurate_transition_clock_overshoot() {
+        let shared = SharedAudioState {
+            is_playing: AtomicBool::new(true),
+            has_source: AtomicBool::new(true),
+            volume_bits: AtomicU32::new(0.8_f32.to_bits()),
+            frames_played: AtomicU64::new(480_000),
+            seek_base_ms: AtomicU64::new(170_000),
+            duration_ms: AtomicU64::new(180_000),
+            ended_count: AtomicU64::new(0),
+            decoder_finished: AtomicBool::new(false),
+            sample_rate: AtomicU32::new(48_000),
+            audio_quality: Mutex::new(None),
+            current_track: Mutex::new(None),
+            current_track_id: Mutex::new(None),
+            track_seq: AtomicU64::new(0),
+            rb_epoch: AtomicU64::new(1),
+            ui_focused: AtomicBool::new(true),
+            ui_visible: AtomicBool::new(true),
+            playback_error: Mutex::new(None),
+            stream_broken: AtomicBool::new(false),
+            active_device_name: Mutex::new(String::new()),
+            preferred_device_name: Mutex::new(None),
+            eq_config: Mutex::new(EqConfig::default()),
+            playback_config: Mutex::new(PlaybackConfig::default()),
+        };
+
+        // Simulate Track 2 starting at frame 500_000 and callback ending at frame 500_480 (10 ms overshoot)
+        let tr = PendingTransition {
+            epoch: 1,
+            trigger_frame: 500_000,
+            start_offset_ms: 0,
+            track: crate::metadata::demo_track_info(),
+            quality: String::from("FLAC"),
+        };
+        apply_transition_clock(&tr, 500_480, &shared);
+        assert_eq!(shared.seek_base_ms.load(Ordering::Relaxed), 0);
+        assert_eq!(shared.frames_played.load(Ordering::Relaxed), 480);
+        assert_eq!(shared.position_ms(), 10);
+
+        // Crossfade handoff starting 4000 ms into Track 2 with 240-frame overshoot (5 ms)
+        let tr_cf = PendingTransition {
+            epoch: 1,
+            trigger_frame: 600_000,
+            start_offset_ms: 4_000,
+            track: crate::metadata::demo_track_info(),
+            quality: String::from("FLAC"),
+        };
+        apply_transition_clock(&tr_cf, 600_240, &shared);
+        assert_eq!(shared.position_ms(), 4_005);
+    }
+
+    #[test]
     #[ignore]
     fn live_audio_engine_advances_clock_over_cpal() {
         let engine = AudioEngine::new().expect("AudioEngine::new");
@@ -2487,6 +2662,7 @@ fn send_audio_frame(
 
 fn fft_broadcaster_loop(
     mut fft_cons: HeapCons<f32>,
+    mut ready_trans_cons: HeapCons<PendingTransition>,
     shared: Arc<SharedAudioState>,
     channel_slot: Arc<Mutex<Option<Channel<AudioFrame>>>>,
     glow_slot: Arc<Mutex<Vec<(String, Channel<AudioFrame>)>>>,
@@ -2514,6 +2690,27 @@ fn fft_broadcaster_loop(
         };
 
         thread::sleep(Duration::from_millis(sleep_ms));
+
+        // Emit any sample-accurate gapless/crossfade transitions triggered by the audio callback.
+        let active_epoch = shared.rb_epoch.load(Ordering::Acquire);
+        while let Some(tr) = ready_trans_cons.try_pop() {
+            if tr.epoch != active_epoch {
+                continue;
+            }
+            if let Ok(mut guard) = shared.audio_quality.lock() {
+                *guard = Some(tr.quality);
+            }
+            shared.set_current_track_meta(Some(tr.track.clone()));
+            if let Ok(mut guard) = shared.playback_error.lock() {
+                *guard = None;
+            }
+            shared.has_source.store(true, Ordering::Relaxed);
+            let snapshot = shared.snapshot();
+            emit_track_transition(TrackTransitionEvent {
+                track: tr.track,
+                snapshot,
+            });
+        }
 
         let seq = shared.track_seq.load(Ordering::Acquire);
         if seq != cached_track_seq {
