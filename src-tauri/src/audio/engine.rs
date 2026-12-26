@@ -33,7 +33,7 @@ use crate::models::{
     AudioDeviceInfo, AudioFrame, PlaybackConfig, PlaybackSnapshot, TrackInfo, TrackTransitionEvent,
 };
 
-const RING_SECONDS: usize = 6;
+const RING_SECONDS: usize = 10;
 const FFT_RING_SAMPLES: usize = 16384;
 const LOUDNESS_REF_DB: f32 = -14.0;
 const MIN_CROSSFADE_TRACK_MS: u64 = 10_000;
@@ -752,9 +752,15 @@ impl AudioEngine {
                 ack: ack_tx,
             })
             .map_err(|e| format!("Audio engine channel closed: {e}"))?;
-        ack_rx
-            .recv()
-            .map_err(|e| format!("Audio decoder dropped ACK: {e}"))??;
+        match ack_rx.recv_timeout(Duration::from_millis(600)) {
+            Ok(res) => res?,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err(String::from("Still buffering — try seeking again in a moment"));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(String::from("Audio decoder disconnected"));
+            }
+        }
         Ok(self.shared.snapshot())
     }
 

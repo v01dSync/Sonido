@@ -197,7 +197,7 @@ impl LyricsCacheManager {
         }
     }
 
-    fn key_path(&self, track: &TrackInfo) -> PathBuf {
+    fn key_path_with_suffix(&self, track: &TrackInfo, suffix: &str) -> PathBuf {
         let raw_key = track.source_id.as_deref().unwrap_or(&track.id);
         let safe: String = raw_key
             .chars()
@@ -215,12 +215,30 @@ impl LyricsCacheManager {
             &safe
         };
         let hash = fnv1a_64(raw_key.as_bytes());
+        self.cache_dir.join(format!("{trimmed}_{hash:016x}_{suffix}.json"))
+    }
+
+    fn key_path(&self, track: &TrackInfo) -> PathBuf {
         // _v6 upgrades cached lyrics to include LastWave word/line sync alongside existing providers
-        self.cache_dir.join(format!("{trimmed}_{hash:016x}_v6.json"))
+        self.key_path_with_suffix(track, "v6")
     }
 
     pub fn load_cached(&self, track: &TrackInfo) -> Option<LyricsTrack> {
         let path = self.key_path(track);
+        let _guard = self.io_lock.lock().ok()?;
+        let data = fs::read(path).ok()?;
+        let mut parsed: LyricsTrack = serde_json::from_slice(&data).ok()?;
+        parsed.track_id = track.id.clone();
+        if (parsed.sync_mode == "none" && parsed.lines.is_empty())
+            || parsed.source.starts_with("Muzo")
+        {
+            return None;
+        }
+        Some(parsed)
+    }
+
+    pub fn load_cached_muzo(&self, track: &TrackInfo) -> Option<LyricsTrack> {
+        let path = self.key_path_with_suffix(track, "muzo_v1");
         let _guard = self.io_lock.lock().ok()?;
         let data = fs::read(path).ok()?;
         let mut parsed: LyricsTrack = serde_json::from_slice(&data).ok()?;
@@ -232,10 +250,22 @@ impl LyricsCacheManager {
     }
 
     pub fn save_cached(&self, track: &TrackInfo, lyrics: &LyricsTrack) {
-        if lyrics.lines.is_empty() {
+        if lyrics.lines.is_empty() || lyrics.source.starts_with("Muzo") {
             return;
         }
         let path = self.key_path(track);
+        if let Ok(_guard) = self.io_lock.lock() {
+            if let Ok(json_bytes) = serde_json::to_vec(lyrics) {
+                let _ = fs::write(path, json_bytes);
+            }
+        }
+    }
+
+    pub fn save_cached_muzo(&self, track: &TrackInfo, lyrics: &LyricsTrack) {
+        if lyrics.lines.is_empty() {
+            return;
+        }
+        let path = self.key_path_with_suffix(track, "muzo_v1");
         if let Ok(_guard) = self.io_lock.lock() {
             if let Ok(json_bytes) = serde_json::to_vec(lyrics) {
                 let _ = fs::write(path, json_bytes);
@@ -275,6 +305,15 @@ pub async fn resolve_lyrics_for_track(
 
     let selected = provider.unwrap_or("auto").trim().to_ascii_lowercase();
     if selected != "auto" && !selected.is_empty() {
+        if selected == "muzo" && !force_refresh {
+            if let Some(mut cached_muzo) = cache.load_cached_muzo(track) {
+                if lyrics_need_transliteration(&cached_muzo) {
+                    populate_lyrics_transliteration(client, &mut cached_muzo).await;
+                    cache.save_cached_muzo(track, &cached_muzo);
+                }
+                return cached_muzo;
+            }
+        }
         let fetched = match selected.as_str() {
             "betterlyrics" => fetch_betterlyrics_ttml(client, track).await,
             "lastwave" => fetch_lastwave_lyrics(client, track).await,
@@ -299,7 +338,7 @@ pub async fn resolve_lyrics_for_track(
                 populate_lyrics_transliteration(client, &mut found).await;
             }
             if selected == "muzo" {
-                cache.save_cached(track, &found);
+                cache.save_cached_muzo(track, &found);
             }
             return found;
         }

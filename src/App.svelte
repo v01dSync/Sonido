@@ -1350,33 +1350,46 @@
     await setAppVolume(val);
   }
 
+  let seekBeforeDragMs = 0;
+
   function handleSeekInput(e: Event) {
+    if (!isSeeking) {
+      seekBeforeDragMs = positionMs;
+    }
     isSeeking = true;
     positionMs = Number((e.target as HTMLInputElement).value);
   }
 
   async function handleSeekCommit(e: Event) {
     const target = Number((e.target as HTMLInputElement).value);
+    const prevPos = seekBeforeDragMs;
     isSeeking = true;
     positionMs = target;
     try {
       const snap = await seekTo(target);
       applySnapshot(snap);
     } catch {
-      // Preserve current playback position when stream cannot seek yet
+      positionMs = prevPos;
+      lastFramePosMs = prevPos;
+      lastFramePerf = performance.now();
+      smoothPosMs = prevPos;
     } finally {
       isSeeking = false;
     }
   }
 
   async function handleSeekCommitMs(targetMs: number) {
+    const prevPos = positionMs;
     isSeeking = true;
     positionMs = targetMs;
     try {
       const snap = await seekTo(targetMs);
       applySnapshot(snap);
     } catch {
-      // Preserve current playback position when stream cannot seek yet
+      positionMs = prevPos;
+      lastFramePosMs = prevPos;
+      lastFramePerf = performance.now();
+      smoothPosMs = prevPos;
     } finally {
       isSeeking = false;
     }
@@ -1442,6 +1455,9 @@
 
   async function jumpToLyricLine(startMs: number) {
     if (!currentTrack || lyrics?.syncMode === "plain") return;
+    const prevPos = positionMs;
+    const prevFramePos = lastFramePosMs;
+    const prevSmooth = smoothPosMs;
     const target = Math.max(0, startMs + lyricsConfig.offsetMs);
     isSeeking = true;
     positionMs = target;
@@ -1452,7 +1468,10 @@
       const snap = await seekTo(target);
       applySnapshot(snap);
     } catch {
-      // Ignore non-fatal seek error without jumping tracks
+      positionMs = prevPos;
+      lastFramePosMs = prevFramePos;
+      lastFramePerf = performance.now();
+      smoothPosMs = prevSmooth;
     } finally {
       isSeeking = false;
     }

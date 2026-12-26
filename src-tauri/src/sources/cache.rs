@@ -16,8 +16,10 @@ use crate::sources::puller::{
 
 const DEFAULT_CACHE_LIMIT_BYTES: u64 = 1_610_612_736; // 1.50 GB (1536 MiB)
 const DEFAULT_AUTO_CACHE_PLAYS: u32 = 3;
-const INITIAL_CHUNK_BYTES: u64 = 131_072; // 128 KB (fast ~80ms start + full moov/sidx)
-const STREAM_CHUNK_BYTES: u64 = 524_288; // 512 KB sequential Range fetches over a single keep-alive socket
+const INITIAL_CHUNK_BYTES: u64 = 131_072; // 128 KB (fast ~80ms start + full moov/sidx for AAC/M4A)
+const INITIAL_CHUNK_BYTES_FLAC: u64 = 524_288; // 512 KB initial pre-buffer for smooth lossless FLAC start
+const NOTIFY_BATCH_BYTES: u64 = 131_072; // wake decoder every 128 KB during continuous streaming
+const FLUSH_BATCH_BYTES: u64 = 524_288; // flush OS page cache every 512 KB for smooth disk I/O
 const MAX_STREAM_REFRESHES: usize = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -270,17 +272,23 @@ impl Read for ProgressiveMediaSource {
 
 impl Seek for ProgressiveMediaSource {
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        let downloaded = self.dl.downloaded.load(Ordering::Acquire);
+        let finished = self.dl.finished.load(Ordering::Acquire);
         let target: i64 = match pos {
             SeekFrom::Start(offset) => offset as i64,
             SeekFrom::Current(delta) => self.pos as i64 + delta,
             SeekFrom::End(delta) => {
-                if self.dl.total_len().is_none() {
-                    let _ = self.ensure_available(u64::MAX);
-                }
-                let total = self
-                    .dl
-                    .total_len()
-                    .unwrap_or_else(|| self.dl.downloaded.load(Ordering::Acquire));
+                // Never block for 20s waiting on EOF when total length is not yet known
+                let total = match self.dl.total_len() {
+                    Some(t) => t,
+                    None if finished => downloaded,
+                    None => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::WouldBlock,
+                            "Still buffering track length",
+                        ));
+                    }
+                };
                 total as i64 + delta
             }
         };
@@ -293,7 +301,24 @@ impl Seek for ProgressiveMediaSource {
         }
 
         let target_u64 = target as u64;
-        self.ensure_available(target_u64)?;
+        // Fail fast instead of freezing the decoder/UI thread when seeking past buffered bytes
+        if !finished && target_u64 > downloaded {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "Still buffering that part of the song",
+            ));
+        }
+
+        if !self.opened_final && self.dl.finalized.load(Ordering::Acquire) && self.dl.final_path.exists() {
+            if let Ok(mut f) = File::open(&self.dl.final_path) {
+                let _ = f.seek(SeekFrom::Start(target_u64));
+                self.reader = f;
+                self.opened_final = true;
+                self.pos = target_u64;
+                return Ok(target_u64);
+            }
+        }
+
         let new_pos = self.reader.seek(SeekFrom::Start(target_u64))?;
         self.pos = new_pos;
         Ok(new_pos)
@@ -399,36 +424,6 @@ async fn fetch_range_chunk(
     })?;
 
     Ok((bytes.to_vec(), full_len))
-}
-
-async fn fetch_range_with_retry(
-    client: &reqwest::Client,
-    url: &str,
-    headers: &HashMap<String, String>,
-    start: u64,
-    end_inclusive: u64,
-) -> Result<(Vec<u8>, Option<u64>), ChunkFetchError> {
-    let mut last_err = ChunkFetchError {
-        message: String::from("Unknown range fetch failure"),
-        is_forbidden: false,
-    };
-    for (attempt, delay_ms) in [0u64, 150, 400, 900].into_iter().enumerate() {
-        if attempt > 0 {
-            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-        }
-        match fetch_range_chunk(client, url, headers, start, end_inclusive).await {
-            Ok(res) => return Ok(res),
-            Err(e) => {
-                let forbidden = e.is_forbidden;
-                last_err = e;
-                // Do not burn ~1.5s retrying a hard 403/410; trigger immediate stream URL refresh
-                if forbidden && attempt >= 1 {
-                    break;
-                }
-            }
-        }
-    }
-    Err(last_err)
 }
 
 pub struct AudioCacheManager {
@@ -1036,11 +1031,17 @@ impl AudioCacheManager {
         let mut active_content_len = resolved.content_length;
         let video_id_owned = resolved.video_id.clone();
 
+        let initial_bytes = if resolved.ext.eq_ignore_ascii_case("flac") {
+            INITIAL_CHUNK_BYTES_FLAC
+        } else {
+            INITIAL_CHUNK_BYTES
+        };
+
         // Pre-fetch the first chunk synchronously before returning so we verify HTTP 200/206
-        // and guarantee MP4 header atoms are on disk before Symphonia probes the stream.
+        // and guarantee header atoms / FLAC STREAMINFO are on disk before Symphonia probes.
         let first_end = active_content_len
-            .map(|len| len.saturating_sub(1).min(INITIAL_CHUNK_BYTES - 1))
-            .unwrap_or(INITIAL_CHUNK_BYTES - 1);
+            .map(|len| len.saturating_sub(1).min(initial_bytes - 1))
+            .unwrap_or(initial_bytes - 1);
 
         let (first_bytes, range_total) = match fetch_range_chunk(
             client,
@@ -1059,8 +1060,8 @@ impl AudioCacheManager {
                 active_headers = refreshed.headers;
                 active_content_len = refreshed.content_length;
                 let end = active_content_len
-                    .map(|len| len.saturating_sub(1).min(INITIAL_CHUNK_BYTES - 1))
-                    .unwrap_or(INITIAL_CHUNK_BYTES - 1);
+                    .map(|len| len.saturating_sub(1).min(initial_bytes - 1))
+                    .unwrap_or(initial_bytes - 1);
                 fetch_range_chunk(client, &active_url, &active_headers, 0, end)
                     .await
                     .map_err(|e| e.message)?
@@ -1146,80 +1147,148 @@ impl AudioCacheManager {
                 let mut offset = first_len;
                 let mut total_opt = known_total;
                 let mut refreshes_used = 0usize;
+                let mut transient_retries = 0usize;
 
-                loop {
-                    if dl_bg.cancelled.load(Ordering::Relaxed) {
-                        return Err(String::from("Cancelled"));
-                    }
+                // Single continuous streaming Range GET eliminates sequential round-trip stalls
+                // on large FLAC files while still resuming cleanly from exact offset on disconnect.
+                while !dl_bg.cancelled.load(Ordering::Relaxed) {
                     if let Some(total) = total_opt {
                         if offset >= total {
                             break;
                         }
                     }
 
-                    let end = match total_opt {
-                        Some(total) => (offset + STREAM_CHUNK_BYTES - 1).min(total - 1),
-                        None => offset + STREAM_CHUNK_BYTES - 1,
+                    let mut req = client_bg
+                        .get(&url_bg)
+                        .timeout(Duration::from_secs(60))
+                        .header("Range", format!("bytes={offset}-"));
+                    for (k, v) in &headers_bg {
+                        req = req.header(k.as_str(), v.as_str());
+                    }
+                    if !headers_bg.contains_key("User-Agent") {
+                        req = req.header(
+                            "User-Agent",
+                            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
+                        );
+                    }
+
+                    let mut resp = match req.send().await {
+                        Ok(r) => r,
+                        Err(e) => {
+                            transient_retries += 1;
+                            if transient_retries <= 3 {
+                                tokio::time::sleep(Duration::from_millis(200 * transient_retries as u64)).await;
+                                continue;
+                            }
+                            return Err(format!("Audio stream request failed: {e}"));
+                        }
                     };
 
-                    let chunk_res =
-                        fetch_range_with_retry(&client_bg, &url_bg, &headers_bg, offset, end).await;
-
-                    let (chunk, chunk_total) = match chunk_res {
-                        Ok(res) => res,
-                        Err(err) if err.is_forbidden && refreshes_used < MAX_STREAM_REFRESHES => {
-                            refreshes_used += 1;
-                            invalidate_visitor_data();
-                            if let Ok(fresh) =
-                                resolve_audio_stream_for_video(&client_bg, &video_id_owned).await
-                            {
-                                let len_matches = match (total_opt, fresh.content_length) {
-                                    (Some(a), Some(b)) => a == b,
-                                    _ => true,
-                                };
-                                if len_matches {
-                                    url_bg = fresh.url;
-                                    headers_bg = fresh.headers;
-                                    fetch_range_with_retry(
-                                        &client_bg,
-                                        &url_bg,
-                                        &headers_bg,
-                                        offset,
-                                        end,
-                                    )
-                                    .await
-                                    .map_err(|e| e.message)?
-                                } else {
-                                    return Err(err.message);
-                                }
-                            } else {
-                                return Err(err.message);
+                    let status = resp.status();
+                    if matches!(
+                        status,
+                        reqwest::StatusCode::FORBIDDEN
+                            | reqwest::StatusCode::GONE
+                            | reqwest::StatusCode::UNAUTHORIZED
+                    ) && refreshes_used < MAX_STREAM_REFRESHES
+                    {
+                        refreshes_used += 1;
+                        invalidate_visitor_data();
+                        if let Ok(fresh) =
+                            resolve_audio_stream_for_video(&client_bg, &video_id_owned).await
+                        {
+                            let len_matches = match (total_opt, fresh.content_length) {
+                                (Some(a), Some(b)) => a == b,
+                                _ => true,
+                            };
+                            if len_matches {
+                                url_bg = fresh.url;
+                                headers_bg = fresh.headers;
+                                continue;
                             }
                         }
-                        Err(err) => return Err(err.message),
-                    };
+                        return Err(format!("Audio CDN returned HTTP {status}"));
+                    }
 
-                    if chunk_total.is_some() && total_opt.is_none() {
-                        total_opt = chunk_total;
-                        if let Ok(mut tg) = dl_bg.total_len.lock() {
-                            *tg = chunk_total;
+                    if !status.is_success() {
+                        return Err(format!("Audio CDN returned HTTP {status}"));
+                    }
+
+                    if total_opt.is_none() {
+                        let full = resp
+                            .headers()
+                            .get(reqwest::header::CONTENT_RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(parse_content_range_total);
+                        if full.is_some() {
+                            total_opt = full;
+                            if let Ok(mut tg) = dl_bg.total_len.lock() {
+                                *tg = full;
+                            }
                         }
                     }
 
-                    if chunk.is_empty() {
-                        break;
+                    let mut since_notify = 0u64;
+                    let mut since_flush = 0u64;
+                    let mut stream_err: Option<String> = None;
+                    let mut received_any = false;
+
+                    loop {
+                        if dl_bg.cancelled.load(Ordering::Relaxed) {
+                            return Err(String::from("Cancelled"));
+                        }
+                        match resp.chunk().await {
+                            Ok(Some(chunk)) => {
+                                if chunk.is_empty() {
+                                    continue;
+                                }
+                                received_any = true;
+                                writer
+                                    .write_all(&chunk)
+                                    .map_err(|e| format!("Cache write error: {e}"))?;
+                                let len = chunk.len() as u64;
+                                offset += len;
+                                since_notify += len;
+                                since_flush += len;
+                                if since_flush >= FLUSH_BATCH_BYTES {
+                                    let _ = writer.flush();
+                                    since_flush = 0;
+                                }
+                                if since_notify >= NOTIFY_BATCH_BYTES {
+                                    dl_bg.downloaded.store(offset, Ordering::Release);
+                                    dl_bg.notify.notify_all();
+                                    since_notify = 0;
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(e) => {
+                                stream_err = Some(format!("Audio stream interrupted: {e}"));
+                                break;
+                            }
+                        }
                     }
 
-                    writer
-                        .write_all(&chunk)
-                        .map_err(|e| format!("Cache write error: {e}"))?;
-                    writer
-                        .flush()
-                        .map_err(|e| format!("Cache flush error: {e}"))?;
-
-                    offset += chunk.len() as u64;
+                    let _ = writer.flush();
                     dl_bg.downloaded.store(offset, Ordering::Release);
                     dl_bg.notify.notify_all();
+
+                    if let Some(err) = stream_err {
+                        if received_any && transient_retries < 4 {
+                            transient_retries += 1;
+                            tokio::time::sleep(Duration::from_millis(180 * transient_retries as u64)).await;
+                            continue;
+                        }
+                        return Err(err);
+                    }
+
+                    if !received_any || total_opt.is_none() {
+                        break;
+                    }
+                    if let Some(total) = total_opt {
+                        if offset >= total {
+                            break;
+                        }
+                    }
                 }
 
                 Ok(offset)
@@ -1404,6 +1473,47 @@ mod tests {
         assert!(mgr.is_track_downloaded(&tr));
         let found = mgr.find_downloaded_track(&tr);
         assert!(found.is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn progressive_seek_fails_fast_past_downloaded_bytes() {
+        let dir = std::env::temp_dir().join("sonido_nonblock_seek_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let part_path = dir.join("song.flac.part");
+        let final_path = dir.join("song.flac");
+        fs::write(&part_path, vec![0u8; 1024]).unwrap();
+
+        let dl = Arc::new(DownloadState {
+            part_path,
+            final_path,
+            downloaded: AtomicU64::new(1024),
+            total_len: Mutex::new(None),
+            finished: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
+            finalized: AtomicBool::new(false),
+            promote_on_complete: AtomicBool::new(false),
+            pinned: AtomicBool::new(false),
+            track: Mutex::new(None),
+            aliases: Mutex::new(Vec::new()),
+            loudness_db: Mutex::new(None),
+            error: Mutex::new(None),
+            notify: Condvar::new(),
+            wait_lock: Mutex::new(()),
+        });
+
+        let mut src = ProgressiveMediaSource::new(dl).unwrap();
+        // Inside buffered bytes -> succeeds immediately
+        assert_eq!(src.seek(SeekFrom::Start(512)).unwrap(), 512);
+        // Past buffered bytes -> returns WouldBlock immediately (never blocks 20s)
+        let err = src.seek(SeekFrom::Start(50_000)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(src.pos, 512);
+        // Unknown EOF -> returns WouldBlock immediately
+        let end_err = src.seek(SeekFrom::End(0)).unwrap_err();
+        assert_eq!(end_err.kind(), std::io::ErrorKind::WouldBlock);
 
         let _ = fs::remove_dir_all(&dir);
     }

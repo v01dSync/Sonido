@@ -116,27 +116,33 @@ fn spawn_lyrics_refresh(app: AppHandle, state: &AppState, track: TrackInfo) {
         .unwrap_or_else(|_| String::from("auto"));
 
     // Fast path: emit cached lyrics synchronously on track change so there is zero lag.
-    if provider == "auto" {
-        if let Some(cached) = lyrics_cache.load_cached(&track) {
-            if let Ok(mut guard) = current_lyrics.lock() {
-                *guard = Some(cached.clone());
-            }
-            let _ = app.emit("sonido://lyrics", &cached);
-            if !crate::sources::translit::lyrics_need_transliteration(&cached) {
-                return;
-            }
-        } else {
-            let empty = LyricsTrack {
-                track_id: track.id.clone(),
-                sync_mode: String::from("none"),
-                source: String::from("Loading"),
-                lines: Vec::new(),
-            };
-            if let Ok(mut guard) = current_lyrics.lock() {
-                *guard = Some(empty.clone());
-            }
-            let _ = app.emit("sonido://lyrics", &empty);
+    // Strictly isolate Muzo lyrics: auto mode never reads Muzo cache.
+    let cached_opt = if provider == "auto" {
+        lyrics_cache.load_cached(&track)
+    } else if provider == "muzo" {
+        lyrics_cache.load_cached_muzo(&track)
+    } else {
+        None
+    };
+    if let Some(cached) = cached_opt {
+        if let Ok(mut guard) = current_lyrics.lock() {
+            *guard = Some(cached.clone());
         }
+        let _ = app.emit("sonido://lyrics", &cached);
+        if !crate::sources::translit::lyrics_need_transliteration(&cached) {
+            return;
+        }
+    } else if provider == "auto" || provider == "muzo" {
+        let empty = LyricsTrack {
+            track_id: track.id.clone(),
+            sync_mode: String::from("none"),
+            source: String::from("Loading"),
+            lines: Vec::new(),
+        };
+        if let Ok(mut guard) = current_lyrics.lock() {
+            *guard = Some(empty.clone());
+        }
+        let _ = app.emit("sonido://lyrics", &empty);
     }
 
     tauri::async_runtime::spawn(async move {
