@@ -12,6 +12,7 @@
   import ProviderLogo from "./lib/components/ProviderLogo.svelte";
   import QueueView from "./lib/components/QueueView.svelte";
   import CinemaStage, { type CinemaTheme } from "./lib/components/CinemaStage.svelte";
+  import { buildM3ShellCssVars, deriveM3SongPalette } from "./lib/m3Theme";
   import {
     clearAudioCache,
     clearCustomBackground,
@@ -444,6 +445,11 @@
   // Keep inset at 0 and overscale smoothly from center to avoid edge bleed without shifting or jumping
   const effectiveBgScale = $derived(
     effectiveBgBlurPx > 0 ? (1 + (effectiveBgBlurPx / 90) * 0.2).toFixed(3) : "1",
+  );
+  const m3ShellVars = $derived(
+    uiStyle === "solid"
+      ? buildM3ShellCssVars(deriveM3SongPalette(palette.hexes), themeMode === "light")
+      : "",
   );
 
   async function handlePickCustomBg(): Promise<void> {
@@ -2323,7 +2329,7 @@
 <div
   class="app-shell"
   class:drop-active={isDraggingOver}
-  style={`--art-1: ${palette.hexes[0] ?? "#f5f5f7"}; --art-2: ${palette.hexes[1] ?? "#d1d1d6"}`}
+  style={`--art-1: ${palette.hexes[0] ?? "#f5f5f7"}; --art-2: ${palette.hexes[1] ?? "#d1d1d6"}${m3ShellVars ? `; ${m3ShellVars}` : ""}`}
 >
   {#if customBg?.mediaType === "video"}
     <video

@@ -1774,6 +1774,25 @@
         </div>
       {/if}
     </div>
+
+    <!-- Support -->
+    <div class="glass-card span-wide">
+      <div class="card-row">
+        <div>
+          <h3>Support</h3>
+          <p>Enjoying Sonido? You can support development on Buy Me a Chai.</p>
+        </div>
+        <a
+          href="https://buymeachai.in/v01dsync"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="glass-btn primary support-link-btn"
+        >
+          <span aria-hidden="true">☕</span>
+          Buy Me a Chai
+        </a>
+      </div>
+    </div>
   </div>
 </section>
 
@@ -2638,5 +2657,13 @@
     font-weight: 700;
     color: var(--text-primary);
     font-variant-numeric: tabular-nums;
+  }
+
+  .support-link-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    text-decoration: none;
+    white-space: nowrap;
   }
 </style>

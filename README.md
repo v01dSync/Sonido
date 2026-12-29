@@ -4,7 +4,7 @@
 
 <h1>Sonido</h1>
 
-**Native desktop music client built with Rust, Tauri v2, and Svelte 5 — crafted with an Apple Liquid Glass interface.**
+**Native desktop music client built with Rust, Tauri v2, and Svelte 5 — featuring dual Apple Liquid Glass & Material 3 Expressive interfaces.**
 
 <p align="center">
   <img src="https://img.shields.io/badge/Rust-000000?style=for-the-badge&logo=rust&logoColor=white" alt="Rust" />
@@ -13,6 +13,7 @@
   <img src="https://img.shields.io/badge/Platform-Windows-0078D4?style=for-the-badge&logo=windows&logoColor=white" alt="Platform Windows" />
   <img src="https://img.shields.io/badge/Status-Beta%20%7C%20PRs%20%26%20Issues%20Closed-EAB308?style=for-the-badge" alt="Beta Status" />
   <a href="https://github.com/v01dSync/Sonido/releases"><img src="https://img.shields.io/github/v/release/v01dSync/Sonido?style=for-the-badge&color=brightgreen" alt="Latest Release" /></a>
+  <a href="https://buymeachai.in/v01dsync"><img src="https://img.shields.io/badge/Buy_Me_a_Chai-FF813F?style=for-the-badge&logo=buymeacoffee&logoColor=white" alt="Buy Me a Chai" /></a>
 </p>
 
 </div>
@@ -26,9 +27,9 @@
 
 ## Overview
 
-Sonido is a fast, native desktop music player built with **Rust**, **Tauri v2**, and **Svelte 5** for Windows. It pairs high-fidelity native audio playback and 64-bit real-time DSP with an adaptive **Apple Liquid Glass** interface that reacts dynamically to your music.
+Sonido is a fast, native desktop music player built with **Rust**, **Tauri v2**, and **Svelte 5** for Windows. It pairs high-fidelity native audio playback and 64-bit real-time DSP with **two complete UI styles** — **Apple Liquid Glass** (default) and **Material 3 Expressive** with **dynamic song-color theming** across both Dark and Light modes.
 
-Designed for both everyday listening and audiophile tuning, Sonido brings together YouTube Music and Spotify integration, smart queue continuation, repeat-listen offline downloads, a 10-band AutoEQ parametric equalizer, word-by-word synchronized lyrics with transliteration, Cinema Stage visualizers, ambient edge glow, and Discord Rich Presence in one lightweight native app.
+Designed for both everyday listening and audiophile tuning, Sonido brings together YouTube Music and Spotify integration, optional BYOK lossless FLAC streaming, gapless playback with equal-power crossfade & loudness normalization, smart queue continuation, repeat-listen offline downloads with cached synced lyrics, a 10-band AutoEQ parametric equalizer, word-by-word synchronized lyrics with transliteration, Cinema Stage visualizers, custom image/GIF/video wallpapers, multi-monitor ambient edge glow, and Discord Rich Presence in one lightweight native app.
 
 ---
 
@@ -41,8 +42,8 @@ Designed for both everyday listening and audiophile tuning, Sonido brings togeth
       <br /><sub><strong>Home &amp; Speed Dial</strong> — Unified recommendations, mood pills, and floating frosted player dock</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/screenshots/now-playing.png" alt="Sonido Now Playing" width="100%" />
-      <br /><sub><strong>Now Playing</strong> — Interactive waveform scrubber, live spectrum strip, and real-time audio telemetry</sub>
+      <img src="docs/screenshots/now-playing.png" alt="Sonido Now Playing — Artist Backdrop Stage" width="100%" />
+      <br /><sub><strong>Now Playing (Artist Stage)</strong> — High-res artist portrait, mirrored spectrum bars, halo rings, vertical volume slider, and smooth gliding synced lyrics</sub>
     </td>
   </tr>
   <tr>
@@ -51,13 +52,17 @@ Designed for both everyday listening and audiophile tuning, Sonido brings togeth
       <br /><sub><strong>Word-Synced Lyrics</strong> — Syllable sweep highlighting, provider selector, and romanization</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/screenshots/cinema-messages.png" alt="Sonido Cinema Stage — Messages" width="100%" />
-      <br /><sub><strong>Cinema Stage (Messages)</strong> — Animated chat bubbles &amp; music cards synced to the track</sub>
+      <img src="docs/screenshots/settings.png" alt="Sonido Settings & Customization" width="100%" />
+      <br /><sub><strong>Settings &amp; Customization</strong> — Liquid Glass / Material 3 switch, custom image/GIF/video wallpapers, blur slider, and multi-monitor Edge Glow</sub>
     </td>
   </tr>
   <tr>
-    <td colspan="2" align="center">
-      <img src="docs/screenshots/cinema-code.png" alt="Sonido Cinema Stage — Code IDE" width="52%" />
+    <td width="50%" align="center">
+      <img src="docs/screenshots/cinema-messages.png" alt="Sonido Cinema Stage — Messages" width="100%" />
+      <br /><sub><strong>Cinema Stage (Messages)</strong> — Animated chat bubbles &amp; music cards synced to the track</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/cinema-code.png" alt="Sonido Cinema Stage — Code IDE" width="100%" />
       <br /><sub><strong>Cinema Stage (Code IDE)</strong> — 3D kinetic syntax-highlighted lyrics mode</sub>
     </td>
   </tr>
@@ -73,11 +78,12 @@ Designed for both everyday listening and audiophile tuning, Sonido brings togeth
 
 #### Playback
 - Stream tracks on demand with zero ads and full seek support
+- Optional BYOK lossless FLAC &amp; 320 kbps AAC streaming with Preferred Audio Quality selector
+- **Gapless Playback** (sample-accurate transition clock), **Equal-Power Crossfade** (`1–12s`), and **Loudness Normalization**
 - Native multi-format local playback (`MP3`, `FLAC`, `M4A`, `AAC`, `OGG`, `WAV`, `ALAC`)
-- Background-resilient Windows real-time audio priority & larger ring-buffer headroom
-- Smart **Auto-Add (`∞`)** continuation blending official studio audio
-- Native **Shuffle** and **Repeat (`Off` / `All` / `One`)** modes
-- Repeat-listen auto-downloading & manual **Downloads** for offline playback
+- Background-resilient Windows real-time audio priority &amp; larger ring-buffer headroom
+- Smart **Auto-Add (`∞`)** continuation, **Shuffle**, **Repeat (`Off` / `All` / `One`)**, and queue management
+- Repeat-listen auto-downloading &amp; offline downloads with priority lyrics caching (**Syllable → Word → Line → Plain**)
 - Drag-and-drop files/folders and system media key controls
 
 </td>
@@ -119,19 +125,21 @@ Designed for both everyday listening and audiophile tuning, Sonido brings togeth
     <td width="50%" valign="top">
 
 #### Social & Presence
-- Built-in **Discord Rich Presence** with live song title, artist, album art, and progress timer
-- Idle status on launch with configurable pause visibility and song link toggles
-- In-app signed software updates directly from **Settings**
+- Built-in **Discord Rich Presence** with live song title, artist, album art, progress timer, and **Listen on Sonido** + source link buttons
+- Idle status on launch with configurable pause visibility and button toggles
+- In-app signed software updates directly from **Settings** with changelog popup
 
 </td>
     <td width="50%" valign="top">
 
 #### Interface
-- Smoked obsidian **Dark** and pearlescent **Light** Liquid Glass themes
-- Album-art palette extraction & ambient background glow
-- Customizable screen **Edge Glow** perimeter overlay with multi-monitor support
+- Dual UI styles: **Liquid Glass** (default) &amp; **Material 3 Expressive** across **Dark** &amp; **Light** modes
+- **Dynamic song-color theming** in Material 3 mode (adapts the entire app shell &amp; Now Playing to album art)
+- Fullscreen **Artist Backdrop Stage** (Liquid Glass) &amp; **Duotone Horizon** (Material 3) with wavy seekbar, capsule EQ bars, vertical volume slider, and auto-hiding controls
+- Custom **image, GIF, and looping video (`.mp4`/`.webm`)** backgrounds with proportional blur control (`0–100%`)
+- Multi-monitor **Edge Glow** perimeter overlay (Follow App / All / Specific Monitor)
 - **Low-End Smooth Mode** to conserve GPU/CPU on lighter systems
-- Collapsible minimal icon sidebar & floating pill dock
+- Collapsible minimal icon sidebar &amp; floating pill dock
 
 </td>
   </tr>
@@ -179,6 +187,16 @@ npm run tauri build
 
 > [!TIP]
 > For local development with hot reload, run `npm run tauri dev`.
+
+---
+
+## Support
+
+If you enjoy using Sonido and want to support ongoing development, you can buy me a chai:
+
+<a href="https://buymeachai.in/v01dsync">
+  <img src="https://img.shields.io/badge/Buy_Me_a_Chai-buymeachai.in%2Fv01dsync-FF813F?style=for-the-badge&logo=buymeacoffee&logoColor=white" alt="Buy Me a Chai" />
+</a>
 
 ---
 

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { findActiveLineIndex, wordSweepProgress } from "../lyricsSync";
+  import { buildDuotoneCssVars, deriveM3SongPalette } from "../m3Theme";
   import type { ColorPalette, LyricsTrack, TrackInfo } from "../types";
   import type { RepeatMode } from "../playbackOrder";
 
@@ -70,6 +71,7 @@
     lyrics,
     offsetMs = 0,
     lowEndMode,
+    uiStyle = "glass",
     paused = false,
     isFullscreen = false,
     shuffleEnabled,
@@ -92,6 +94,14 @@
     onExit,
     formatMs,
   }: Props = $props();
+
+  const isDuotone = $derived(uiStyle === "solid");
+  const duotoneVars = $derived(
+    isDuotone ? buildDuotoneCssVars(deriveM3SongPalette(palette.hexes)) : "",
+  );
+  const DUOTONE_BAR_COUNT = 18;
+  const DUOTONE_BAR_INDICES = Array.from({ length: DUOTONE_BAR_COUNT }, (_, i) => i);
+  let duotoneBarEls: (HTMLSpanElement | null)[] = new Array(DUOTONE_BAR_COUNT).fill(null);
 
   let stageEl = $state<HTMLElement | null>(null);
   let canvasEl = $state<HTMLCanvasElement | null>(null);
@@ -254,19 +264,28 @@
     let cachedGradKey = "";
     let cachedGradW = 0;
 
+    const DUO_SMOOTH = new Float32Array(DUOTONE_BAR_COUNT);
+    const DUO_CURVE = new Float32Array(DUOTONE_BAR_COUNT);
+    for (let i = 0; i < DUOTONE_BAR_COUNT; i++) {
+      const dist = Math.abs((i + 0.5) / DUOTONE_BAR_COUNT - 0.5) * 2;
+      DUO_CURVE[i] = 0.55 + 0.45 * (1 - dist * 0.8);
+    }
+
     const measure = () => {
-      const canvas = canvasEl;
       const stage = stageEl;
-      if (!canvas || !stage) return;
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      if (!stage) return;
       const w = Math.max(1, Math.round(stage.clientWidth));
       const h = Math.max(1, Math.round(stage.clientHeight));
       stageW = w;
       stageH = h;
-      if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
-        canvas.width = Math.round(w * dpr);
-        canvas.height = Math.round(h * dpr);
-        cachedGrad = null;
+      const canvas = canvasEl;
+      if (canvas) {
+        const dpr = Math.min(2, window.devicePixelRatio || 1);
+        if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+          canvas.width = Math.round(w * dpr);
+          canvas.height = Math.round(h * dpr);
+          cachedGrad = null;
+        }
       }
       if (artBoxEl) {
         const sr = stage.getBoundingClientRect();
@@ -302,6 +321,34 @@
       if (now - lastDraw < minInterval) return;
       lastDraw = now;
 
+      const activePlay = isPlaying && !paused;
+      const atk = activePlay ? 0.28 : 0.08;
+      smoothBass += ((activePlay ? bass : 0) - smoothBass) * atk;
+      smoothMid += ((activePlay ? mid : 0) - smoothMid) * atk;
+      smoothHigh += ((activePlay ? high : 0) - smoothHigh) * atk;
+      smoothBeat += ((activePlay ? beat : 0) - smoothBeat) * (activePlay ? 0.34 : 0.1);
+      phase += activePlay ? 0.02 + smoothBass * 0.026 : 0.004;
+
+      const specLen = spectrum.length;
+
+      // Duotone Horizon (Material 3): drive 18 chunky GPU scaleY capsules directly — zero canvas work!
+      if (isDuotone) {
+        for (let i = 0; i < DUOTONE_BAR_COUNT; i++) {
+          const el = duotoneBarEls[i];
+          if (!el) continue;
+          const dist = Math.abs((i + 0.5) / DUOTONE_BAR_COUNT - 0.5) * 2;
+          const bin = specLen > 0 ? Math.min(specLen - 1, Math.floor(dist * (specLen - 1))) : 0;
+          const raw = activePlay && specLen > 0 ? (spectrum[bin] ?? 0) : 0;
+          const wave = 0.22 + 0.14 * Math.sin(i * 0.72 + phase * 1.1);
+          const target = activePlay
+            ? Math.min(1, Math.max(0.18, wave * 0.45 + raw * 0.85 + smoothBass * DUO_CURVE[i] * 0.35 + smoothBeat * 0.12))
+            : Math.max(0.18, 0.26 + 0.18 * Math.abs(Math.sin(i * 0.6 + 0.4)));
+          DUO_SMOOTH[i] += (target - DUO_SMOOTH[i]) * (target > DUO_SMOOTH[i] ? 0.36 : 0.16);
+          el.style.transform = `scaleY(${DUO_SMOOTH[i].toFixed(3)})`;
+        }
+        return;
+      }
+
       const canvas = canvasEl;
       if (!canvas) return;
       const ctx = canvas.getContext("2d");
@@ -310,14 +357,6 @@
       const dpr = Math.min(2, window.devicePixelRatio || 1);
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, stageW, stageH);
-
-      const activePlay = isPlaying && !paused;
-      const atk = activePlay ? 0.28 : 0.08;
-      smoothBass += ((activePlay ? bass : 0) - smoothBass) * atk;
-      smoothMid += ((activePlay ? mid : 0) - smoothMid) * atk;
-      smoothHigh += ((activePlay ? high : 0) - smoothHigh) * atk;
-      smoothBeat += ((activePlay ? beat : 0) - smoothBeat) * (activePlay ? 0.34 : 0.1);
-      phase += activePlay ? 0.02 + smoothBass * 0.026 : 0.004;
 
       if (!cachedGrad || cachedGradKey !== gradKey || cachedGradW !== stageW) {
         const g = ctx.createLinearGradient(0, 0, stageW, 0);
@@ -328,8 +367,6 @@
         cachedGradKey = gradKey;
         cachedGradW = stageW;
       }
-
-      const specLen = spectrum.length;
 
       // 1. Concentric audio-reactive organic halo rings centered on cached album center
       if (artBaseR > 0) {
@@ -420,11 +457,335 @@
 
 <section
   class="stage-root"
+  class:duotone={isDuotone}
   class:controls-hidden={!controlsVisible}
   class:low-end={lowEndMode}
   bind:this={stageEl}
+  style={duotoneVars}
   aria-label="Now Playing Stage"
 >
+  {#if isDuotone}
+    <!-- Material 3 Expressive: Duotone Horizon Stage -->
+    <div class="dh-bg" aria-hidden="true">
+      <img
+        src={backdropSrc}
+        alt=""
+        class:portrait={usingArtistPortrait}
+        class:album-fallback={!usingArtistPortrait}
+        decoding="async"
+        referrerpolicy="no-referrer"
+        onerror={(e) => {
+          const img = e.currentTarget as HTMLImageElement;
+          if (img.src !== (coverUrl || sonidoLogo)) img.src = coverUrl || sonidoLogo;
+        }}
+      />
+      <div class="dh-tint"></div>
+      <div class="dh-fade"></div>
+    </div>
+
+    <!-- 18 Chunky Rounded Capsule Audio Bars (GPU scaleY, zero canvas) -->
+    <div class="dh-eq" aria-hidden="true">
+      {#each DUOTONE_BAR_INDICES as idx (idx)}
+        <span
+          class="dh-eq-bar"
+          bind:this={duotoneBarEls[idx]}
+          style="transform: scaleY(0.28);"
+        ></span>
+      {/each}
+    </div>
+
+    <!-- Top Chrome (auto-hides on idle) -->
+    <header class="stage-topbar stage-chrome">
+      <div class="dh-top-pill">
+        <span class="dh-brand-dot" aria-hidden="true"></span>
+        <div class="pf-copy">
+          <span class="pf-kicker">
+            {isBuffering ? "BUFFERING" : currentTrack?.album ? "PLAYING FROM ALBUM" : "NOW PLAYING"}
+          </span>
+          <strong>
+            {currentTrack?.album || (audioQuality ? audioQuality : `Output · ${(sampleRate / 1000).toFixed(1)} kHz`)}
+          </strong>
+        </div>
+        {#if audioQuality && !isBuffering}
+          <span class="dh-badge">{audioQuality}</span>
+        {/if}
+        {#if currentTrack?.cached}
+          <span class="dh-badge">Offline</span>
+        {/if}
+      </div>
+
+      <div class="stage-top-actions">
+        {#if onToggleFullscreen}
+          <button
+            type="button"
+            class="dh-icon-btn"
+            onclick={onToggleFullscreen}
+            title={isFullscreen ? "Exit Fullscreen" : "Enter Fullscreen"}
+            aria-label={isFullscreen ? "Exit Fullscreen" : "Enter Fullscreen"}
+          >
+            {#if isFullscreen}
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M9 3v6H3M15 3v6h6M9 21v-6H3M15 21v-6h6" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            {:else}
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            {/if}
+          </button>
+        {/if}
+        {#if onExit}
+          <button
+            type="button"
+            class="dh-icon-btn"
+            onclick={onExit}
+            title="Back to Home"
+            aria-label="Back to Home"
+          >
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2">
+              <path d="M18 6 6 18M6 6l12 12" stroke-linecap="round" />
+            </svg>
+          </button>
+        {/if}
+      </div>
+    </header>
+
+    <!-- Left Vertical Volume Slider (auto-hides on idle; no AutoEQ slider) -->
+    <div class="dh-vol stage-chrome">
+      <span class="dh-vol-pct">{Math.round(volume * 100)}%</span>
+      <input
+        class="dh-vert-slider"
+        type="range"
+        min="0"
+        max="1"
+        step="0.01"
+        value={volume}
+        aria-label="Volume"
+        oninput={(e) => {
+          revealControls();
+          onVolumeChange(Number((e.currentTarget as HTMLInputElement).value));
+        }}
+      />
+      <button
+        type="button"
+        class="vol-mute-btn"
+        onclick={toggleMute}
+        title={volume <= 0.01 ? "Unmute" : "Mute"}
+        aria-label={volume <= 0.01 ? "Unmute" : "Mute"}
+      >
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
+          <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" stroke-linejoin="round" />
+          {#if volume <= 0.01}
+            <path d="m22 9-6 6M16 9l6 6" stroke-linecap="round" />
+          {:else if volume < 0.5}
+            <path d="M15.54 8.46a5 5 0 0 1 0 7.07" stroke-linecap="round" />
+          {:else}
+            <path d="M15.54 8.46a5 5 0 0 1 0 7.07" stroke-linecap="round" />
+            <path d="M19.07 4.93a10 10 0 0 1 0 14.14" stroke-linecap="round" />
+          {/if}
+        </svg>
+      </button>
+    </div>
+
+    <!-- Right-side Floating Synced Lyrics in Duotone Negative Space -->
+    <div class="dh-lyrics-zone">
+      {#if isInterlude}
+        <div class="interlude-dots dh-dots" aria-hidden="true">
+          <span></span><span></span><span></span>
+        </div>
+      {/if}
+
+      {#if lyricLines.length === 0}
+        <p class="dh-lyrics-placeholder">
+          {#if lyrics?.source === "Loading"}
+            Loading lyrics...
+          {:else}
+            {currentTrack ? "♪ Instrumental / No synced lyrics" : "Pick a track to start playing"}
+          {/if}
+        </p>
+      {:else}
+        <div class="lyrics-viewport dh-lyrics-vp" bind:this={lyricsViewportEl}>
+          <div
+            class="lyrics-stack dh-lyrics-stack"
+            class:snap={lyricsSnap}
+            bind:this={lyricsTrackEl}
+            style={`transform: translate3d(0, ${lyricsOffsetY.toFixed(1)}px, 0);`}
+          >
+            {#each lyricLines as line, idx (idx)}
+              {@const isPlain = lyrics?.syncMode === "plain"}
+              {@const isActive = isPlain ? idx === 0 : idx === activeIdx}
+              {@const isPast = !isPlain && activeIdx >= 0 && idx < activeIdx}
+              {@const dist = isPlain ? 0 : Math.abs(idx - (activeIdx >= 0 ? activeIdx : 0))}
+              <button
+                type="button"
+                data-np-line={idx}
+                class="st-lyric dh-lyric"
+                class:active={isActive}
+                class:prev={isPast}
+                class:far={dist >= 3}
+                onclick={() => {
+                  if (!isPlain) {
+                    onSeekCommitMs(Math.max(0, line.startMs + offsetMs));
+                  }
+                }}
+              >
+                {#if isActive && line.words.length > 0 && !isPlain}
+                  {#each line.words as word, wi (wi)}
+                    {@const wp = wordSweepProgress(word, effPosMs)}
+                    <span class="dh-sw-word" style={`--wp: ${(wp * 100).toFixed(1)}%;`}>{word.text}</span>
+                  {/each}
+                {:else}
+                  {line.text}
+                {/if}
+              </button>
+            {/each}
+          </div>
+        </div>
+      {/if}
+    </div>
+
+    <!-- Bottom-Left Monumental Album Cover + Title & Artist -->
+    <div class="dh-meta">
+      <div
+        class="dh-art"
+        bind:this={artBoxEl}
+        style={!lowEndMode && isPlaying ? `transform: scale(${1 + beat * 0.018});` : ""}
+      >
+        <img
+          src={coverUrl || sonidoLogo}
+          alt={currentTrack?.title || "Sonido"}
+          decoding="async"
+          referrerpolicy="no-referrer"
+        />
+      </div>
+      <div class="dh-meta-copy">
+        <h1>{currentTrack ? currentTrack.title : "Nothing playing"}</h1>
+        <p class="dh-meta-artist">{currentTrack ? currentTrack.artist : "Search or pick any song to play"}</p>
+        {#if currentTrack?.album}
+          <p class="dh-meta-album">{currentTrack.album}</p>
+        {/if}
+      </div>
+    </div>
+
+    <!-- Bottom-Center Minimal Control Row (Wavy Seekbar + Squircle Play/Pause, auto-hides on idle) -->
+    <div class="dh-controls stage-chrome">
+      <div class="dh-seek-row">
+        <span>{formatMs(displayPosMs)}</span>
+        <button
+          type="button"
+          class="dh-wave-seek"
+          class:playing={isPlaying && !lowEndMode}
+          aria-label="Seek position"
+          onclick={handleSeekClick}
+        >
+          <span class="dh-wave-track"></span>
+          <span
+            class="dh-wave-fill"
+            style={`clip-path: inset(0 ${(100 - progressRatio * 100).toFixed(2)}% 0 0);`}
+          ></span>
+          <span
+            class="hairline-dot-track"
+            style={`transform: translate3d(${(progressRatio * 100).toFixed(3)}%, 0, 0);`}
+          >
+            <span class="dh-thumb"></span>
+          </span>
+        </button>
+        <span>{durationMs > 0 ? `-${formatMs(Math.max(0, durationMs - displayPosMs))}` : "0:00"}</span>
+      </div>
+
+      <div class="dh-transport">
+        <button
+          type="button"
+          class="dh-t-btn"
+          class:active={shuffleEnabled}
+          onclick={onToggleShuffle}
+          title={shuffleEnabled ? "Shuffle: On" : "Shuffle: Off"}
+          aria-label="Shuffle"
+        >
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
+        <button type="button" class="dh-t-btn" onclick={onPrev} title="Previous" aria-label="Previous">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
+            <path d="M6 6h2v12H6zm3.5 6 9-6v12z" />
+          </svg>
+        </button>
+        <button
+          type="button"
+          class="dh-play-btn"
+          class:is-playing={isPlaying}
+          onclick={onTogglePlay}
+          title="Play / Pause"
+          aria-label="Play or Pause"
+        >
+          {#if isPlaying}
+            <svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor">
+              <path d="M7 5h3.5v14H7zm6.5 0H17v14h-3.5z" />
+            </svg>
+          {:else}
+            <svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor">
+              <path d="M8 5v14l11-7z" />
+            </svg>
+          {/if}
+        </button>
+        <button type="button" class="dh-t-btn" onclick={onNext} title="Next" aria-label="Next">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
+            <path d="M16 6h2v12h-2zM5.5 18l9-6-9-6z" />
+          </svg>
+        </button>
+        <button
+          type="button"
+          class="dh-t-btn repeat-btn"
+          class:active={repeatMode !== "off"}
+          onclick={onCycleRepeat}
+          title={repeatMode === "one" ? "Repeat: One" : repeatMode === "all" ? "Repeat: All" : "Repeat: Off"}
+          aria-label={`Repeat: ${repeatMode}`}
+        >
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="m17 2 4 4-4 4" stroke-linecap="round" stroke-linejoin="round" />
+            <path d="M3 11v-1a4 4 0 0 1 4-4h14" stroke-linecap="round" stroke-linejoin="round" />
+            <path d="m7 22-4-4 4-4" stroke-linecap="round" stroke-linejoin="round" />
+            <path d="M21 13v1a4 4 0 0 1-4 4H3" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          {#if repeatMode === "one"}
+            <span class="rep-1">1</span>
+          {/if}
+        </button>
+        <button
+          type="button"
+          class="dh-t-btn"
+          class:active={autoQueueEnabled}
+          onclick={onToggleAutoQueue}
+          title={autoQueueEnabled ? "Auto-Queue: On" : "Auto-Queue: Off"}
+          aria-label="Auto-Queue"
+        >
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M18.178 8c5.096 0 5.096 8 0 8-5.095 0-7.133-8-12.739-8-4.585 0-4.585 8 0 8 5.606 0 7.644-8 12.74-8z" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
+        <button type="button" class="dh-t-btn" onclick={onStop} title="Stop" aria-label="Stop">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor">
+            <rect x="6" y="6" width="12" height="12" rx="2" />
+          </svg>
+        </button>
+        <button type="button" class="dh-pill-btn" onclick={onOpenCinemaStage}>Cinema</button>
+      </div>
+    </div>
+
+    <!-- Bottom-Right Lyrics Offset & Full Lyrics Shortcut (auto-hides on idle) -->
+    <div class="stage-bottom-right stage-chrome">
+      {#if onOffsetDelta}
+        <div class="dh-offset-pill">
+          <button type="button" onclick={() => onOffsetDelta(-250)}>-0.25s</button>
+          <span>lyrics {offsetMs >= 0 ? `+${(offsetMs / 1000).toFixed(2)}s` : `${(offsetMs / 1000).toFixed(2)}s`}</span>
+          <button type="button" onclick={() => onOffsetDelta(250)}>+0.25s</button>
+        </div>
+      {/if}
+      <button type="button" class="dh-pill-btn" onclick={onOpenLyrics}>Full Lyrics</button>
+    </div>
+  {:else}
+  <!-- Liquid Glass: Artist Backdrop Stage -->
   <!-- Full-bleed Artist Portrait (or crisp Album Cover fallback) -->
   <div class="stage-bg" aria-hidden="true">
     <img
@@ -738,6 +1099,7 @@
     {/if}
     <button type="button" class="chrome-text-btn" onclick={onOpenLyrics}>Full Lyrics</button>
   </div>
+  {/if}
 </section>
 
 <style>
@@ -1346,6 +1708,558 @@
 
   .art-frame {
     will-change: transform;
+  }
+
+  /* ============================================================
+   * Material 3 Expressive: Duotone Horizon Stage (zero blur)
+   * Dynamic song-derived tonal palette via inline --dh-d-* / --dh-l-* vars
+   * ============================================================ */
+  .stage-root.duotone {
+    --dh-bg: var(--dh-d-bg, #12150e);
+    --dh-bg-rgb: var(--dh-d-bg-rgb, 18, 21, 14);
+    --dh-surface: var(--dh-d-surface, #1e2318);
+    --dh-surface-hi: var(--dh-d-surface-hi, #293021);
+    --dh-ink: var(--dh-d-ink, #f5f4ed);
+    --dh-muted: var(--dh-d-muted, rgba(245, 244, 237, 0.56));
+    --dh-accent: var(--dh-d-accent, #b5cf6b);
+    --dh-accent-ink: var(--dh-d-accent-ink, #13170a);
+    --dh-tint-1: var(--dh-d-tint-1, rgba(181, 207, 107, 0.58));
+    --dh-tint-2: var(--dh-d-tint-2, rgba(148, 174, 82, 0.40));
+    background: var(--dh-bg);
+    color: var(--dh-ink);
+  }
+
+  :global(:root[data-theme="light"]) .stage-root.duotone {
+    --dh-bg: var(--dh-l-bg, #f3f0e7);
+    --dh-bg-rgb: var(--dh-l-bg-rgb, 243, 240, 231);
+    --dh-surface: var(--dh-l-surface, #e6e1d3);
+    --dh-surface-hi: var(--dh-l-surface-hi, #d9d3c1);
+    --dh-ink: var(--dh-l-ink, #181b12);
+    --dh-muted: var(--dh-l-muted, rgba(24, 27, 18, 0.56));
+    --dh-accent: var(--dh-l-accent, #546b2e);
+    --dh-accent-ink: var(--dh-l-accent-ink, #ffffff);
+    --dh-tint-1: var(--dh-l-tint-1, rgba(84, 107, 46, 0.38));
+    --dh-tint-2: var(--dh-l-tint-2, rgba(130, 148, 86, 0.24));
+  }
+
+  .dh-bg {
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    overflow: hidden;
+    pointer-events: none;
+    contain: strict;
+    background: var(--dh-bg);
+  }
+
+  .dh-bg img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    filter: grayscale(1) contrast(1.22) brightness(0.9);
+    transition: opacity 0.45s ease;
+  }
+
+  .dh-bg img.portrait {
+    object-position: 26% 18%;
+    opacity: 0.92;
+  }
+
+  .dh-bg img.album-fallback {
+    object-position: center;
+    opacity: 0.58;
+    transform: scale(1.06);
+  }
+
+  .dh-tint {
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(
+      110deg,
+      var(--dh-tint-1) 0%,
+      var(--dh-tint-2) 40%,
+      rgba(var(--dh-bg-rgb), 0.85) 76%,
+      var(--dh-bg) 100%
+    );
+    mix-blend-mode: multiply;
+  }
+
+  :global(:root[data-theme="light"]) .dh-tint {
+    background: linear-gradient(
+      110deg,
+      var(--dh-tint-1) 0%,
+      var(--dh-tint-2) 44%,
+      rgba(var(--dh-bg-rgb), 0.84) 76%,
+      var(--dh-bg) 100%
+    );
+    mix-blend-mode: normal;
+  }
+
+  .dh-fade {
+    position: absolute;
+    inset: 0;
+    background:
+      linear-gradient(90deg, rgba(var(--dh-bg-rgb), 0.28) 0%, rgba(var(--dh-bg-rgb), 0.16) 28%, rgba(var(--dh-bg-rgb), 0.72) 56%, var(--dh-bg) 82%),
+      linear-gradient(180deg, rgba(var(--dh-bg-rgb), 0.54) 0%, rgba(var(--dh-bg-rgb), 0.0) 28%, rgba(var(--dh-bg-rgb), 0.12) 66%, rgba(var(--dh-bg-rgb), 0.88) 100%);
+  }
+
+  :global(:root[data-theme="light"]) .dh-fade {
+    background:
+      linear-gradient(90deg, rgba(var(--dh-bg-rgb), 0.18) 0%, rgba(var(--dh-bg-rgb), 0.14) 28%, rgba(var(--dh-bg-rgb), 0.76) 56%, var(--dh-bg) 82%),
+      linear-gradient(180deg, rgba(var(--dh-bg-rgb), 0.56) 0%, rgba(var(--dh-bg-rgb), 0.0) 28%, rgba(var(--dh-bg-rgb), 0.12) 66%, rgba(var(--dh-bg-rgb), 0.88) 100%);
+  }
+
+  .dh-eq {
+    position: absolute;
+    top: 22px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 4;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    height: 76px;
+    pointer-events: none;
+  }
+
+  .dh-eq-bar {
+    width: clamp(12px, 1.55vw, 22px);
+    height: 100%;
+    border-radius: 999px;
+    background: var(--dh-accent);
+    transform-origin: center center;
+    will-change: transform;
+    opacity: 0.92;
+  }
+
+  .dh-top-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 14px;
+    border-radius: 18px;
+    background: var(--dh-surface);
+    color: var(--dh-ink);
+    max-width: min(460px, 40vw);
+  }
+
+  .dh-brand-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 999px;
+    background: var(--dh-accent);
+    flex-shrink: 0;
+  }
+
+  .dh-top-pill .pf-kicker {
+    color: var(--dh-muted);
+  }
+
+  .dh-top-pill .pf-copy strong {
+    color: var(--dh-ink);
+  }
+
+  .dh-badge {
+    font-size: 0.66rem;
+    font-weight: 700;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: var(--dh-surface-hi);
+    color: var(--dh-accent);
+    white-space: nowrap;
+  }
+
+  .dh-icon-btn {
+    width: 40px;
+    height: 40px;
+    border-radius: 14px;
+    display: grid;
+    place-items: center;
+    background: var(--dh-surface);
+    color: var(--dh-ink);
+    transition: background 0.16s ease, transform 0.16s ease;
+  }
+
+  .dh-icon-btn:hover {
+    background: var(--dh-surface-hi);
+    transform: scale(1.04);
+  }
+
+  .dh-vol {
+    position: absolute;
+    left: 26px;
+    top: 50%;
+    transform: translateY(-50%);
+    z-index: 6;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    padding: 12px 7px;
+    border-radius: 999px;
+    background: var(--dh-surface);
+    color: var(--dh-ink);
+  }
+
+  .dh-vol-pct {
+    font-size: 0.66rem;
+    font-weight: 700;
+    color: var(--dh-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .dh-vert-slider {
+    writing-mode: vertical-lr;
+    direction: rtl;
+    width: 16px;
+    height: 132px;
+    accent-color: var(--dh-accent);
+    cursor: pointer;
+  }
+
+  .dh-lyrics-zone {
+    position: absolute;
+    top: 118px;
+    right: 52px;
+    bottom: 136px;
+    left: 48%;
+    z-index: 4;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    justify-content: center;
+    text-align: left;
+    min-width: 0;
+  }
+
+  .dh-dots span {
+    background: var(--dh-accent);
+  }
+
+  .dh-lyrics-placeholder {
+    font-size: 1.55rem;
+    font-weight: 700;
+    color: var(--dh-muted);
+    margin: 0;
+  }
+
+  .dh-lyrics-vp {
+    height: 100%;
+    max-height: 540px;
+  }
+
+  .dh-lyrics-stack {
+    align-items: flex-start;
+    margin-left: 0;
+    margin-right: auto;
+    padding: 8px 16px 8px 4px;
+    max-width: 660px;
+  }
+
+  .dh-lyric {
+    text-align: left;
+    justify-content: flex-start;
+    transform-origin: left center;
+    color: var(--dh-ink);
+    text-shadow: none;
+    opacity: 0.34;
+    font-size: clamp(1.38rem, 2.35vw, 2.15rem);
+  }
+
+  .dh-lyric.prev {
+    opacity: 0.28;
+  }
+
+  .dh-lyric.far {
+    opacity: 0.14;
+  }
+
+  .dh-lyric.active {
+    color: var(--dh-accent);
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1.03);
+  }
+
+  .dh-sw-word {
+    display: inline-block;
+    color: transparent;
+    background-image: linear-gradient(
+      90deg,
+      var(--dh-accent) 0%,
+      var(--dh-accent) var(--wp, 0%),
+      var(--dh-muted) var(--wp, 0%),
+      var(--dh-muted) 100%
+    );
+    -webkit-background-clip: text;
+    background-clip: text;
+  }
+
+  .dh-meta {
+    position: absolute;
+    left: 28px;
+    bottom: 24px;
+    z-index: 5;
+    display: flex;
+    align-items: flex-end;
+    gap: 16px;
+    max-width: min(420px, 30vw);
+    pointer-events: none;
+  }
+
+  .dh-art {
+    width: clamp(96px, 10.5vw, 156px);
+    aspect-ratio: 1 / 1;
+    border-radius: 16px;
+    overflow: hidden;
+    flex-shrink: 0;
+    border: 2px solid var(--dh-accent);
+    background: var(--dh-surface);
+    transition: transform 0.12s ease-out;
+    will-change: transform;
+  }
+
+  .dh-art img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+
+  .dh-meta-copy {
+    min-width: 0;
+    padding-bottom: 4px;
+  }
+
+  .dh-meta-copy h1 {
+    margin: 0;
+    font-size: clamp(1.35rem, 2.15vw, 1.95rem);
+    font-weight: 800;
+    letter-spacing: -0.025em;
+    color: var(--dh-ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .dh-meta-artist {
+    margin: 4px 0 0;
+    font-size: 0.92rem;
+    font-weight: 600;
+    color: var(--dh-accent);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .dh-meta-album {
+    margin: 2px 0 0;
+    font-size: 0.78rem;
+    color: var(--dh-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .dh-controls {
+    position: absolute;
+    left: 50%;
+    bottom: 24px;
+    transform: translateX(-50%);
+    z-index: 6;
+    width: min(410px, 34vw);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .dh-seek-row {
+    width: 100%;
+    display: grid;
+    grid-template-columns: 38px 1fr 42px;
+    align-items: center;
+    gap: 10px;
+    font-size: 0.72rem;
+    font-weight: 600;
+    color: var(--dh-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .dh-wave-seek {
+    position: relative;
+    height: 22px;
+    display: flex;
+    align-items: center;
+    background: transparent;
+    cursor: pointer;
+  }
+
+  .dh-wave-track {
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: 4px;
+    border-radius: 999px;
+    background: var(--dh-surface-hi);
+  }
+
+  .dh-wave-fill {
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: 4px;
+    border-radius: 999px;
+    background: var(--dh-accent);
+    will-change: clip-path;
+    pointer-events: none;
+  }
+
+  .dh-wave-seek.playing .dh-wave-fill {
+    height: 12px;
+    border-radius: 0;
+    background-color: var(--dh-accent);
+    -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='32' height='12' viewBox='0 0 32 12'%3E%3Cpath d='M0 6 Q8 0 16 6 T32 6' fill='none' stroke='black' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E");
+    mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='32' height='12' viewBox='0 0 32 12'%3E%3Cpath d='M0 6 Q8 0 16 6 T32 6' fill='none' stroke='black' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E");
+    -webkit-mask-repeat: repeat-x;
+    mask-repeat: repeat-x;
+    -webkit-mask-size: 32px 12px;
+    mask-size: 32px 12px;
+    animation: dhWaveFlow 1.35s linear infinite;
+  }
+
+  @keyframes dhWaveFlow {
+    from {
+      -webkit-mask-position-x: 0;
+      mask-position-x: 0;
+    }
+    to {
+      -webkit-mask-position-x: 32px;
+      mask-position-x: 32px;
+    }
+  }
+
+  .dh-thumb {
+    width: 4px;
+    height: 16px;
+    border-radius: 999px;
+    background: var(--dh-accent);
+    transform: translateX(-50%);
+    pointer-events: none;
+  }
+
+  .dh-transport {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .dh-t-btn {
+    position: relative;
+    width: 34px;
+    height: 34px;
+    border-radius: 999px;
+    display: grid;
+    place-items: center;
+    color: var(--dh-muted);
+    background: transparent;
+    transition: color 0.14s ease, background 0.14s ease;
+  }
+
+  .dh-t-btn:hover,
+  .dh-t-btn.active {
+    color: var(--dh-ink);
+    background: var(--dh-surface-hi);
+  }
+
+  .dh-play-btn {
+    width: 52px;
+    height: 52px;
+    border-radius: 999px;
+    display: grid;
+    place-items: center;
+    background: var(--dh-accent);
+    color: var(--dh-accent-ink);
+    transition: border-radius 0.22s cubic-bezier(0.22, 1, 0.36, 1), transform 0.16s ease;
+  }
+
+  .dh-play-btn.is-playing {
+    border-radius: 16px;
+  }
+
+  .dh-play-btn:hover {
+    transform: scale(1.05);
+  }
+
+  .dh-pill-btn {
+    padding: 7px 13px;
+    border-radius: 999px;
+    background: var(--dh-surface);
+    color: var(--dh-ink);
+    font-size: 0.74rem;
+    font-weight: 600;
+    transition: background 0.14s ease;
+  }
+
+  .dh-pill-btn:hover {
+    background: var(--dh-surface-hi);
+  }
+
+  .dh-offset-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 12px;
+    border-radius: 999px;
+    background: var(--dh-surface);
+    font-size: 0.72rem;
+    color: var(--dh-muted);
+  }
+
+  .dh-offset-pill button {
+    font-weight: 700;
+    color: var(--dh-ink);
+  }
+
+  @media (max-width: 1120px) {
+    .dh-controls {
+      width: min(360px, 38vw);
+    }
+    .dh-meta {
+      max-width: 34vw;
+    }
+    .dh-art {
+      width: 96px;
+    }
+  }
+
+  @media (max-width: 900px) {
+    .dh-eq {
+      display: none;
+    }
+    .dh-lyrics-zone {
+      left: 84px;
+      right: 24px;
+      top: 84px;
+      bottom: 196px;
+      align-items: center;
+      text-align: center;
+    }
+    .dh-lyrics-stack,
+    .dh-lyric {
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+    }
+    .dh-controls {
+      width: calc(100% - 48px);
+      bottom: 16px;
+    }
+    .dh-meta {
+      display: none;
+    }
   }
 
   @media (max-width: 900px) {

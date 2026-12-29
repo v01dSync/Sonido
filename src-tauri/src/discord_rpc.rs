@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use crate::models::TrackInfo;
 
 const DISCORD_APP_ID: &str = "1579850298862866564";
+const SONIDO_GITHUB_URL: &str = "https://github.com/v01dSync/Sonido";
 
 const OP_HANDSHAKE: u32 = 0;
 const OP_FRAME: u32 = 1;
@@ -353,45 +354,61 @@ pub fn build_set_activity_payload(
                 }
             }
 
-            if config.show_buttons && !t.is_demo {
-                if let Some(ref sid) = t.source_id {
-                    let id = sid.trim();
-                    if !id.is_empty() {
-                        let btn = match t.source.as_str() {
-                            "ytm" | "youtube" => Some((
-                                "Listen on YouTube Music",
-                                format!("https://music.youtube.com/watch?v={id}"),
-                            )),
-                            "spotify" => Some((
-                                "Listen on Spotify",
-                                format!("https://open.spotify.com/track/{id}"),
-                            )),
-                            _ => None,
-                        };
-                        if let Some((label, url)) = btn {
-                            obj.insert(
-                                String::from("buttons"),
-                                json!([{ "label": label, "url": url }]),
-                            );
+            if config.show_buttons {
+                let mut buttons: Vec<Value> = Vec::with_capacity(2);
+                if !t.is_demo {
+                    if let Some(ref sid) = t.source_id {
+                        let id = sid.trim();
+                        if !id.is_empty() {
+                            let btn = match t.source.as_str() {
+                                "ytm" | "youtube" => Some((
+                                    "Listen on YouTube Music",
+                                    format!("https://music.youtube.com/watch?v={id}"),
+                                )),
+                                "spotify" => Some((
+                                    "Listen on Spotify",
+                                    format!("https://open.spotify.com/track/{id}"),
+                                )),
+                                _ => None,
+                            };
+                            if let Some((label, url)) = btn {
+                                buttons.push(json!({ "label": label, "url": url }));
+                            }
                         }
                     }
                 }
+                buttons.push(json!({
+                    "label": "Listen on Sonido",
+                    "url": SONIDO_GITHUB_URL,
+                }));
+                obj.insert(String::from("buttons"), Value::Array(buttons));
             }
 
             Value::Object(obj)
         }
         // Idling presence while Sonido is open (or when paused with Hide When Paused enabled)
-        _ => json!({
-            "type": 2,
-            "details": "Idling",
-            "state": "Sonido",
-            "assets": {
-                "large_image": "sonido_logo",
-                "large_text": "Sonido",
-                "small_image": "sonido_logo",
-                "small_text": "Idle"
+        _ => {
+            let mut idle_obj = serde_json::Map::new();
+            idle_obj.insert(String::from("type"), json!(2));
+            idle_obj.insert(String::from("details"), json!("Idling"));
+            idle_obj.insert(String::from("state"), json!("Sonido"));
+            idle_obj.insert(
+                String::from("assets"),
+                json!({
+                    "large_image": "sonido_logo",
+                    "large_text": "Sonido",
+                    "small_image": "sonido_logo",
+                    "small_text": "Idle"
+                }),
+            );
+            if config.show_buttons {
+                idle_obj.insert(
+                    String::from("buttons"),
+                    json!([{ "label": "Listen on Sonido", "url": SONIDO_GITHUB_URL }]),
+                );
             }
-        }),
+            Value::Object(idle_obj)
+        }
     };
 
     json!({
@@ -604,6 +621,8 @@ mod tests {
             act["buttons"][0]["url"],
             "https://music.youtube.com/watch?v=PEM0Vs8jf1w"
         );
+        assert_eq!(act["buttons"][1]["label"], "Listen on Sonido");
+        assert_eq!(act["buttons"][1]["url"], SONIDO_GITHUB_URL);
     }
 
     #[test]
