@@ -441,6 +441,10 @@
   const effectiveBgBlurPx = $derived(
     bgBlurEnabled ? Math.round((Math.min(100, Math.max(0, bgBlurPercent)) / 100) * 90) : 0,
   );
+  // Keep inset at 0 and overscale smoothly from center to avoid edge bleed without shifting or jumping
+  const effectiveBgScale = $derived(
+    effectiveBgBlurPx > 0 ? (1 + (effectiveBgBlurPx / 90) * 0.2).toFixed(3) : "1",
+  );
 
   async function handlePickCustomBg(): Promise<void> {
     const saved = await pickAndSaveCustomBackground();
@@ -2331,7 +2335,7 @@
       muted
       playsinline
       disablepictureinpicture
-      style={`filter: ${effectiveBgBlurPx > 0 ? `blur(${effectiveBgBlurPx}px) saturate(112%)` : "none"}; inset: ${effectiveBgBlurPx > 0 ? "-12%" : "0"}; transform: translate3d(0, 0, 0) scale(${effectiveBgBlurPx > 0 ? 1.08 : 1});`}
+      style={`filter: ${effectiveBgBlurPx > 0 ? `blur(${effectiveBgBlurPx}px) saturate(112%)` : "none"}; transform: translate3d(0, 0, 0) scale(${effectiveBgScale});`}
       aria-hidden="true"
     ></video>
   {:else if customBg?.mediaType === "image" && uiVisible && uiFocused}
@@ -2340,13 +2344,13 @@
       src={customBg.url}
       alt=""
       decoding="async"
-      style={`filter: ${effectiveBgBlurPx > 0 ? `blur(${effectiveBgBlurPx}px) saturate(112%)` : "none"}; inset: ${effectiveBgBlurPx > 0 ? "-12%" : "0"}; transform: translate3d(0, 0, 0) scale(${effectiveBgBlurPx > 0 ? 1.08 : 1});`}
+      style={`filter: ${effectiveBgBlurPx > 0 ? `blur(${effectiveBgBlurPx}px) saturate(112%)` : "none"}; transform: translate3d(0, 0, 0) scale(${effectiveBgScale});`}
       aria-hidden="true"
     />
   {:else if !lowEndMode && uiStyle === "glass" && uiVisible && uiFocused}
     <div
       class="ambient-backdrop"
-      style={`background-image: url('${coverFor(currentTrack) || sonidoLogo}'); filter: ${effectiveBgBlurPx > 0 ? `blur(${effectiveBgBlurPx}px) saturate(115%)` : "none"}; inset: ${effectiveBgBlurPx > 0 ? "-12%" : "0"}; transform: translate3d(0, 0, 0) scale(${effectiveBgBlurPx > 0 ? 1.08 : 1});`}
+      style={`background-image: url('${coverFor(currentTrack) || sonidoLogo}'); filter: ${effectiveBgBlurPx > 0 ? `blur(${effectiveBgBlurPx}px) saturate(115%)` : "none"}; transform: translate3d(0, 0, 0) scale(${effectiveBgScale});`}
       aria-hidden="true"
     ></div>
   {/if}
@@ -3488,13 +3492,16 @@
 
   .ambient-backdrop {
     position: absolute;
-    inset: -12%;
+    inset: 0;
+    width: 100%;
+    height: 100%;
     z-index: 0;
     background-size: cover;
     background-position: center;
     opacity: 0.22;
     pointer-events: none;
-    transform: translate3d(0, 0, 0) scale(1.08);
+    transform: translate3d(0, 0, 0) scale(1);
+    transform-origin: center center;
     will-change: transform;
     contain: strict;
   }
