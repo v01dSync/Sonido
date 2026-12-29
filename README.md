@@ -43,7 +43,7 @@ Designed for both everyday listening and audiophile tuning, Sonido brings togeth
     </td>
     <td width="50%" align="center">
       <img src="docs/screenshots/now-playing-m3.png" alt="Sonido Now Playing — Material 3 Duotone Horizon" width="100%" />
-      <br /><sub><strong>Now Playing (Material 3 · Duotone Horizon Preview)</strong> — Two-tone duotone portrait, 18 capsule EQ bars, wavy seekbar, and dynamic song-color theming</sub>
+      <br /><sub><strong>Now Playing (Material 3 · Duotone Horizon)</strong> — Two-tone duotone portrait, 18 capsule EQ bars, wavy seekbar, and dynamic song-color theming</sub>
     </td>
   </tr>
   <tr>
