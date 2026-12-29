@@ -38,18 +38,18 @@ Designed for both everyday listening and audiophile tuning, Sonido brings togeth
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/screenshots/home.png" alt="Sonido Home & Speed Dial" width="100%" />
-      <br /><sub><strong>Home &amp; Speed Dial</strong> — Unified recommendations, mood pills, and floating frosted player dock</sub>
+      <img src="docs/screenshots/now-playing.png" alt="Sonido Now Playing — Artist Backdrop Stage" width="100%" />
+      <br /><sub><strong>Now Playing (Liquid Glass · Artist Stage)</strong> — High-res artist portrait, mirrored spectrum bars, halo rings, vertical volume slider, and smooth gliding synced lyrics</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/screenshots/now-playing.png" alt="Sonido Now Playing — Artist Backdrop Stage" width="100%" />
-      <br /><sub><strong>Now Playing (Artist Stage)</strong> — High-res artist portrait, mirrored spectrum bars, halo rings, vertical volume slider, and smooth gliding synced lyrics</sub>
+      <img src="docs/screenshots/now-playing-m3.png" alt="Sonido Now Playing — Material 3 Duotone Horizon" width="100%" />
+      <br /><sub><strong>Now Playing (Material 3 · Duotone Horizon Preview)</strong> — Two-tone duotone portrait, 18 capsule EQ bars, wavy seekbar, and dynamic song-color theming</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/screenshots/lyrics.png" alt="Sonido Synced Lyrics" width="100%" />
-      <br /><sub><strong>Word-Synced Lyrics</strong> — Syllable sweep highlighting, provider selector, and romanization</sub>
+      <img src="docs/screenshots/home.png" alt="Sonido Home & Speed Dial" width="100%" />
+      <br /><sub><strong>Home &amp; Speed Dial</strong> — Unified recommendations, mood pills, and floating frosted player dock</sub>
     </td>
     <td width="50%" align="center">
       <img src="docs/screenshots/settings.png" alt="Sonido Settings & Customization" width="100%" />
@@ -58,11 +58,17 @@ Designed for both everyday listening and audiophile tuning, Sonido brings togeth
   </tr>
   <tr>
     <td width="50%" align="center">
+      <img src="docs/screenshots/lyrics.png" alt="Sonido Synced Lyrics" width="100%" />
+      <br /><sub><strong>Word-Synced Lyrics</strong> — Syllable sweep highlighting, provider selector, and romanization</sub>
+    </td>
+    <td width="50%" align="center">
       <img src="docs/screenshots/cinema-messages.png" alt="Sonido Cinema Stage — Messages" width="100%" />
       <br /><sub><strong>Cinema Stage (Messages)</strong> — Animated chat bubbles &amp; music cards synced to the track</sub>
     </td>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/cinema-code.png" alt="Sonido Cinema Stage — Code IDE" width="100%" />
+  </tr>
+  <tr>
+    <td colspan="2" align="center">
+      <img src="docs/screenshots/cinema-code.png" alt="Sonido Cinema Stage — Code IDE" width="52%" />
       <br /><sub><strong>Cinema Stage (Code IDE)</strong> — 3D kinetic syntax-highlighted lyrics mode</sub>
     </td>
   </tr>
