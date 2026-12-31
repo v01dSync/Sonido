@@ -5,6 +5,7 @@ export default defineConfig({
   plugins: [svelte()],
   clearScreen: false,
   build: {
+    target: ["es2020", "chrome95", "edge95"],
     rollupOptions: {
       input: {
         main: "index.html",

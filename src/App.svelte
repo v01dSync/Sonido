@@ -13,6 +13,8 @@
   import QueueView from "./lib/components/QueueView.svelte";
   import CinemaStage, { type CinemaTheme } from "./lib/components/CinemaStage.svelte";
   import { buildM3ShellCssVars, deriveM3SongPalette } from "./lib/m3Theme";
+  import { detectWindowsPlatform } from "./lib/winCompat";
+  import { cancelSmoothScroll, initSmoothScroll } from "./lib/smoothScroll";
   import {
     clearAudioCache,
     clearCustomBackground,
@@ -351,6 +353,8 @@
   let lastLowEndFramePerf = 0;
   let uiVisible = $state(typeof document !== "undefined" ? !document.hidden : true);
   let uiFocused = $state(typeof document !== "undefined" ? document.hasFocus() : true);
+  let isWin10 = $state(false);
+  let contentCanvasEl = $state<HTMLElement | null>(null);
   let lyricsScrollEl = $state<HTMLDivElement | null>(null);
   let lastScrolledLine = -1;
   let lastLyricsTrackId: string | null = null;
@@ -440,11 +444,15 @@
   });
 
   const effectiveBgBlurPx = $derived(
-    bgBlurEnabled ? Math.round((Math.min(100, Math.max(0, bgBlurPercent)) / 100) * 90) : 0,
+    bgBlurEnabled
+      ? Math.round((Math.min(100, Math.max(0, bgBlurPercent)) / 100) * (isWin10 ? 36 : 90))
+      : 0,
   );
   // Keep inset at 0 and overscale smoothly from center to avoid edge bleed without shifting or jumping
   const effectiveBgScale = $derived(
-    effectiveBgBlurPx > 0 ? (1 + (effectiveBgBlurPx / 90) * 0.2).toFixed(3) : "1",
+    effectiveBgBlurPx > 0
+      ? (1 + (effectiveBgBlurPx / (isWin10 ? 36 : 90)) * 0.2).toFixed(3)
+      : "1",
   );
   const m3ShellVars = $derived(
     uiStyle === "solid"
@@ -1159,7 +1167,23 @@
   async function handleRefreshTaste() {
     isRefreshingTaste = true;
     try {
-      accountsLibrary = await refreshTasteRecommendations();
+      const jobs: Promise<unknown>[] = [
+        refreshTasteRecommendations().then((lib) => {
+          accountsLibrary = lib;
+        }),
+      ];
+      const q = searchQuery.trim();
+      if (q) {
+        const effectiveSource = searchSource === "all" && !accountsLibrary.accounts.spotify.connected
+          ? "ytm"
+          : searchSource;
+        jobs.push(
+          searchSongs(q, effectiveSource).then((res) => {
+            searchResults = res;
+          }),
+        );
+      }
+      await Promise.allSettled(jobs);
     } catch (e) {
       errorMsg = String(e);
     } finally {
@@ -1759,6 +1783,14 @@
   }
 
   $effect(() => {
+    void activeTab;
+    if (contentCanvasEl) {
+      cancelSmoothScroll(contentCanvasEl);
+      contentCanvasEl.scrollTop = 0;
+    }
+  });
+
+  $effect(() => {
     if (uiVisible && uiFocused && (activeTab === "lyrics" || activeTab === "stage" || cinemaOpen) && isPlaying) {
       if (!lyricsRafId) {
         lyricsRafId = requestAnimationFrame(tickLyricsClock);
@@ -1793,6 +1825,34 @@
   onMount(() => {
     let disposed = false;
     const disposeCipherBridge = initYtmCipherBridge();
+    const disposeSmoothScroll = initSmoothScroll();
+
+    detectWindowsPlatform()
+      .then((info) => {
+        if (disposed) return;
+        isWin10 = info.isWin10;
+        document.documentElement.dataset.win10 = info.isWin10 ? "true" : "false";
+        document.documentElement.dataset.winVersion = info.isWin11
+          ? "win11"
+          : info.isWin10
+            ? "win10"
+            : "other";
+      })
+      .catch(() => {});
+
+    const onWindowError = (ev: ErrorEvent) => {
+      if (ev.message && !/ResizeObserver/i.test(ev.message)) {
+        errorMsg = `UI error: ${ev.message}`;
+      }
+    };
+    const onUnhandledRejection = (ev: PromiseRejectionEvent) => {
+      const reason = ev.reason instanceof Error ? ev.reason.message : String(ev.reason ?? "");
+      if (reason && !/AbortError|ResizeObserver/i.test(reason)) {
+        errorMsg = `Unexpected error: ${reason}`;
+      }
+    };
+    window.addEventListener("error", onWindowError);
+    window.addEventListener("unhandledrejection", onUnhandledRejection);
 
     getVersion()
       .then((ver) => {
@@ -2142,6 +2202,22 @@
         void exitNowPlayingStage();
         return;
       }
+      if (
+        e.code === "KeyF" &&
+        activeTab === "stage" &&
+        !cinemaOpen &&
+        !showWhatsNewModal &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !e.metaKey &&
+        !isEditable(e.target)
+      ) {
+        e.preventDefault();
+        if (!e.repeat) {
+          void toggleStageFullscreen();
+        }
+        return;
+      }
       if (e.code === "Escape" && cinemaOpen) {
         e.preventDefault();
         exitCinemaStage();
@@ -2206,6 +2282,8 @@
       window.clearInterval(endCheckTimer);
       window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("keyup", onKeyUp, true);
+      window.removeEventListener("error", onWindowError);
+      window.removeEventListener("unhandledrejection", onUnhandledRejection);
       window.removeEventListener("focus", syncVisibility);
       window.removeEventListener("blur", syncVisibility);
       document.removeEventListener("visibilitychange", syncVisibility);
@@ -2222,6 +2300,7 @@
       unlistenAccountsPromise.then((u) => u());
       unlistenDownloadsPromise.then((u) => u());
       disposeCipherBridge();
+      disposeSmoothScroll();
     };
   });
 </script>
@@ -2771,7 +2850,12 @@
           title="Settings"
           aria-label="Settings"
         >
-          <span class="nav-ico">⚙</span>
+          <span class="nav-ico" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+            </svg>
+          </span>
           {#if sidebarExpanded}
             <span>Settings</span>
           {/if}
@@ -2789,7 +2873,7 @@
             <p class="rail-empty">Drop audio files or search a song above.</p>
           {:else}
             <ul class="rail-list">
-              {#each queue as track, i (track.id)}
+              {#each queue as track, i (`${track.id}::${i}`)}
                 <li>
                   <button
                     type="button"
@@ -2840,7 +2924,7 @@
     </aside>
 
     <!-- Scrollable Active Page -->
-    <main class="content-canvas">
+    <main class="content-canvas" bind:this={contentCanvasEl}>
       {#if errorMsg}
         <div class="error-banner">{errorMsg}</div>
       {/if}
@@ -2914,7 +2998,7 @@
             </div>
           {:else}
             <ul class="search-results">
-              {#each searchResults as track (track.id)}
+              {#each searchResults as track, i (`${track.id}::${i}`)}
                 {@const menuKey = "discover:" + track.id}
                 {@const isDl = downloadingIds.includes(track.id)}
                 <li class="result-row" class:active={currentTrack?.id === track.id}>
@@ -3410,7 +3494,7 @@
               <button type="button" class="device-item" class:active={preferredDevice === null} onclick={() => selectAudioDevice(null)}>
                 Auto (Windows Default)
               </button>
-              {#each audioDevices as dev (dev.name)}
+              {#each audioDevices as dev, idx (`${dev.name}::${idx}`)}
                 <button type="button" class="device-item" class:active={dev.isActive && preferredDevice === dev.name} onclick={() => selectAudioDevice(dev.name)}>
                   <span class="dev-ellipsis">{dev.name}</span>
                   {#if dev.isActive}
@@ -3580,6 +3664,7 @@
     display: flex;
     gap: 8px;
     max-width: 460px;
+    min-width: 140px;
     width: 100%;
     justify-self: center;
   }
@@ -3618,6 +3703,32 @@
     display: flex;
     align-items: center;
     gap: 8px;
+    flex-shrink: 0;
+  }
+
+  @media (max-width: 1140px) {
+    .topbar {
+      gap: 10px;
+      padding: 0 12px;
+    }
+    .pill-ctrl,
+    .pill-btn {
+      padding: 6px 9px;
+      font-size: 0.74rem;
+    }
+    .brand span {
+      display: none;
+    }
+  }
+
+  @media (max-width: 940px) {
+    .search-btn {
+      padding: 7px 12px;
+      font-size: 0.76rem;
+    }
+    .accounts-pill span:not(.dot) {
+      display: none;
+    }
   }
 
   .resolver-wrap {
@@ -3832,6 +3943,8 @@
   }
 
   .nav-rail {
+    position: relative;
+    z-index: 20;
     background: var(--bg-panel);
     backdrop-filter: var(--glass-blur);
     -webkit-backdrop-filter: var(--glass-blur);
@@ -3841,6 +3954,8 @@
     flex-direction: column;
     gap: 16px;
     min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
   }
 
   .nav-rail.collapsed {
@@ -3888,6 +4003,7 @@
     gap: 10px;
     padding: 10px 12px;
     border-radius: 14px;
+    flex-shrink: 0;
     font-size: 0.85rem;
     font-weight: 500;
     color: var(--text-secondary);
@@ -4016,6 +4132,8 @@
   }
 
   .content-canvas {
+    position: relative;
+    z-index: 1;
     overflow-y: auto;
     overscroll-behavior: contain;
     padding: 22px 26px;
@@ -4024,7 +4142,6 @@
     flex-direction: column;
     gap: 14px;
     contain: layout style;
-    will-change: scroll-position;
   }
 
   .error-banner {
@@ -4685,6 +4802,12 @@
     align-items: center;
     justify-content: center;
     padding: 24px;
+  }
+
+  :global(:root[data-win10="true"]) .whats-new-backdrop {
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    background: rgba(6, 8, 12, 0.74);
   }
 
   .whats-new-modal {

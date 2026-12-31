@@ -700,7 +700,7 @@
         {#if audioDevices.length === 0}
           <span class="empty-note">Default system audio device active</span>
         {:else}
-          {#each audioDevices as dev (dev.name)}
+          {#each audioDevices as dev, idx (`${dev.name}::${idx}`)}
             {@const isSelected = preferredDevice ? preferredDevice === dev.name : dev.isDefault}
             <button
               type="button"
@@ -1859,8 +1859,6 @@
     padding: 4px;
     border-radius: 999px;
     background: var(--bg-glass-pill);
-    backdrop-filter: var(--glass-blur-soft);
-    -webkit-backdrop-filter: var(--glass-blur-soft);
     border: 1px solid var(--glass-border);
   }
 
@@ -1895,8 +1893,6 @@
     padding: 20px;
     border-radius: 24px;
     background: var(--bg-glass);
-    backdrop-filter: var(--glass-blur);
-    -webkit-backdrop-filter: var(--glass-blur);
     border: 1px solid var(--glass-border);
     box-shadow: var(--glass-shadow-soft);
   }
@@ -2200,6 +2196,8 @@
   }
 
   .band-slider {
+    -webkit-appearance: slider-vertical;
+    appearance: slider-vertical;
     writing-mode: vertical-lr;
     direction: rtl;
     width: 24px;

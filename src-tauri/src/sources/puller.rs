@@ -9,7 +9,10 @@ use tokio::sync::oneshot;
 
 use crate::models::TrackInfo;
 use crate::sources::accounts::build_sapisidhash;
-use crate::sources::search::{score_candidate, search_ytm_innertube};
+use crate::sources::search::{
+    score_ytm_candidate, search_ytm_candidates_all, search_ytm_candidates_songs,
+    MIN_PLAYBACK_MATCH_SCORE,
+};
 
 const INNERTUBE_PLAYER_URL: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
 const INNERTUBE_YTM_PLAYER_URL: &str =
@@ -227,6 +230,34 @@ pub fn extract_visitor_data_token(raw: &str) -> Option<String> {
     }
 }
 
+async fn gather_ytm_match_candidates(
+    client: &reqwest::Client,
+    track: &TrackInfo,
+) -> Vec<(i32, crate::sources::search::YtmCandidate)> {
+    let query = format!("{} - {}", track.artist, track.title);
+    let (all_res, songs_res) = tokio::join!(
+        search_ytm_candidates_all(client, &query),
+        search_ytm_candidates_songs(client, &query)
+    );
+    let mut merged: Vec<crate::sources::search::YtmCandidate> = Vec::new();
+    if let Ok(items) = songs_res {
+        merged.extend(items);
+    }
+    if let Ok(items) = all_res {
+        for item in items {
+            if !merged.iter().any(|c| c.track.source_id == item.track.source_id) {
+                merged.push(item);
+            }
+        }
+    }
+    let mut scored: Vec<(i32, crate::sources::search::YtmCandidate)> = merged
+        .into_iter()
+        .map(|c| (score_ytm_candidate(track, &c), c))
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    scored
+}
+
 pub async fn resolve_video_id(
     client: &reqwest::Client,
     track: &TrackInfo,
@@ -238,12 +269,12 @@ pub async fn resolve_video_id(
     }
 
     let query = format!("{} - {}", track.artist, track.title);
-    let candidates = search_ytm_innertube(client, &query).await?;
-    let best = candidates
+    let scored = gather_ytm_match_candidates(client, track).await;
+    let best = scored
         .into_iter()
-        .max_by_key(|c| score_candidate(track, c))
-        .and_then(|c| c.source_id)
-        .ok_or_else(|| format!("No playable audio match found for \"{query}\""))?;
+        .find(|(score, c)| *score >= MIN_PLAYBACK_MATCH_SCORE && c.track.source_id.is_some())
+        .and_then(|(_, c)| c.track.source_id)
+        .ok_or_else(|| format!("No accurate official audio match found for \"{query}\""))?;
     Ok(best)
 }
 
@@ -368,24 +399,25 @@ pub async fn resolve_audio_stream_with_options(
         Err(e) => e,
     };
 
-    // If the primary video ID is region/bot-blocked, try up to 2 alternate search matches for the same song
-    let query = format!("{} - {}", track.artist, track.title);
+    // If the primary video ID is region/bot-blocked, only try alternate matches that
+    // actually match the SAME song and artist (never fall back to a cover or different song).
     if !track.title.trim().is_empty() {
-        if let Ok(mut candidates) = search_ytm_innertube(client, &query).await {
-            candidates.sort_by_key(|c| std::cmp::Reverse(score_candidate(track, c)));
-            let mut tried = 0usize;
-            for cand in candidates {
-                let Some(alt_id) = cand.source_id.filter(|id| !id.is_empty() && id != &video_id)
-                else {
-                    continue;
-                };
-                tried += 1;
-                if let Ok(resolved) = resolve_audio_stream_for_video(client, &alt_id).await {
-                    return Ok(resolved);
-                }
-                if tried >= 2 {
-                    break;
-                }
+        let scored = gather_ytm_match_candidates(client, track).await;
+        let mut tried = 0usize;
+        for (score, cand) in scored {
+            if score < MIN_PLAYBACK_MATCH_SCORE {
+                break;
+            }
+            let Some(alt_id) = cand.track.source_id.filter(|id| !id.is_empty() && id != &video_id)
+            else {
+                continue;
+            };
+            tried += 1;
+            if let Ok(resolved) = resolve_audio_stream_for_video_with_options(client, &alt_id, allow_premium).await {
+                return Ok(resolved);
+            }
+            if tried >= 2 {
+                break;
             }
         }
     }

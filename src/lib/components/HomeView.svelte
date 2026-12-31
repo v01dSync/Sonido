@@ -46,6 +46,30 @@
   let showAllTaste = $state(false);
   let mixPage = $state(0);
   let showAllMixes = $state(false);
+  let refreshSeed = $state(0);
+  let wasRefreshing = false;
+
+  $effect(() => {
+    if (wasRefreshing && !isRefreshingTaste) {
+      refreshSeed += 1;
+      speedDialPage = 0;
+      tastePage = 0;
+      mixPage = 0;
+    }
+    wasRefreshing = isRefreshingTaste;
+  });
+
+  function shuffleWithSeed<T>(items: T[], seed: number): T[] {
+    if (seed === 0 || items.length <= 1) return items;
+    const copy = items.slice();
+    let s = (seed * 2654435761) >>> 0;
+    for (let i = copy.length - 1; i > 0; i--) {
+      s = (s * 1664525 + 1013904223) >>> 0;
+      const j = s % (i + 1);
+      [copy[i], copy[j]] = [copy[j], copy[i]];
+    }
+    return copy;
+  }
 
   const SPEED_DIAL_PAGE_SIZE = 12;
   const TASTE_PAGE_SIZE = 12;
@@ -89,7 +113,8 @@
     return true;
   }
 
-  // Speed dial contains ONLY playable songs (no playlists or stations)
+  // Speed dial contains ONLY playable songs (no playlists or stations).
+  // After pressing Refresh, prioritize freshly fetched tastePicks and reshuffle with combinedPicks.
   const speedDialAll = $derived.by<TrackInfo[]>(() => {
     const out: TrackInfo[] = [];
     const seen = new Set<string>();
@@ -101,16 +126,30 @@
       seen.add(key);
       out.push(t);
     };
-    for (const t of combinedPicks) {
-      pushTrack(t);
-      if (out.length >= 36) break;
-    }
-    if (out.length < 36) {
-      for (const t of tastePicks) {
+
+    const primary = refreshSeed > 0 ? shuffleWithSeed(tastePicks, refreshSeed) : combinedPicks;
+    const secondary = refreshSeed > 0 ? shuffleWithSeed(combinedPicks, refreshSeed + 17) : tastePicks;
+
+    if (refreshSeed > 0) {
+      // Interleave fresh taste picks with reshuffled home picks so Speed Dial feels fresh every click
+      const maxLen = Math.max(primary.length, secondary.length);
+      for (let i = 0; i < maxLen && out.length < 36; i++) {
+        if (primary[i]) pushTrack(primary[i]);
+        if (out.length < 36 && secondary[i]) pushTrack(secondary[i]);
+      }
+    } else {
+      for (const t of primary) {
         pushTrack(t);
         if (out.length >= 36) break;
       }
+      if (out.length < 36) {
+        for (const t of secondary) {
+          pushTrack(t);
+          if (out.length >= 36) break;
+        }
+      }
     }
+
     if (out.length < 12) {
       for (const t of queue) {
         pushTrack(t);
@@ -136,11 +175,12 @@
   });
 
   const mixPageCount = $derived(Math.max(1, Math.ceil(combinedPicks.length / MIX_PAGE_SIZE)));
+  const mixList = $derived(refreshSeed > 0 ? shuffleWithSeed(combinedPicks, refreshSeed + 31) : combinedPicks);
   const mixVisible = $derived.by(() => {
-    if (showAllMixes) return combinedPicks;
+    if (showAllMixes) return mixList;
     const safePage = Math.min(mixPage, mixPageCount - 1);
     const start = safePage * MIX_PAGE_SIZE;
-    return combinedPicks.slice(start, start + MIX_PAGE_SIZE);
+    return mixList.slice(start, start + MIX_PAGE_SIZE);
   });
 </script>
 
@@ -169,10 +209,40 @@
     </button>
   </div>
 
-  <!-- Greeting -->
+  <!-- Greeting + Always-Visible Refresh Button -->
   <header class="greeting-head">
-    <h1>{greeting}</h1>
-    <p>{dateLabel}</p>
+    <div>
+      <h1>{greeting}</h1>
+      <p>{dateLabel}</p>
+    </div>
+    {#if onRefreshTaste}
+      <button
+        type="button"
+        class="home-refresh-btn"
+        disabled={isRefreshingTaste}
+        onclick={onRefreshTaste}
+        title="Refresh Discover & recommendations"
+        aria-label="Refresh Discover & recommendations"
+      >
+        <svg
+          class="refresh-ico"
+          class:spinning={isRefreshingTaste}
+          viewBox="0 0 24 24"
+          width="15"
+          height="15"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2.1"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+          <path d="M21 3v6h-6" />
+        </svg>
+        <span>{isRefreshingTaste ? "Refreshing..." : "Refresh Discover"}</span>
+      </button>
+    {/if}
   </header>
 
   <!-- YouTube Music-Style Speed Dial (First section, songs only) -->
@@ -591,6 +661,14 @@
     font-weight: 600;
   }
 
+  .greeting-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+  }
+
   .greeting-head h1 {
     margin: 0;
     font-size: 1.95rem;
@@ -603,6 +681,40 @@
     margin: 4px 0 0;
     font-size: 0.84rem;
     color: var(--text-secondary);
+  }
+
+  .home-refresh-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 8px 14px;
+    border-radius: 999px;
+    background: var(--bg-glass-pill);
+    border: 1px solid var(--glass-border);
+    color: var(--text-primary);
+    font-size: 0.78rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
+  }
+
+  .home-refresh-btn:hover:not(:disabled) {
+    background: var(--bg-card-hover);
+    border-color: var(--glass-border-strong);
+  }
+
+  .home-refresh-btn:disabled {
+    opacity: 0.65;
+    cursor: default;
+  }
+
+  .refresh-ico.spinning {
+    animation: homeSpin 0.85s linear infinite;
+  }
+
+  @keyframes homeSpin {
+    from { transform: rotate(0deg); }
+    to { transform: rotate(360deg); }
   }
 
   .section-block {

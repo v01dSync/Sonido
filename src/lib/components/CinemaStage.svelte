@@ -1808,6 +1808,12 @@
     box-shadow: 0 22px 52px rgba(0, 0, 0, 0.64), inset 0 1px 0 rgba(255, 255, 255, 0.20);
   }
 
+  :global(:root[data-win10="true"]) .cinema-popover,
+  :global(:root[data-win10="true"]) .cinema-dock {
+    backdrop-filter: blur(14px) saturate(140%);
+    -webkit-backdrop-filter: blur(14px) saturate(140%);
+  }
+
   .vd-track {
     display: flex;
     align-items: center;

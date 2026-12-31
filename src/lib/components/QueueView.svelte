@@ -778,6 +778,16 @@
     box-shadow: var(--glass-shadow);
   }
 
+  :global(:root[data-win10="true"]) .queue-hero {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
+  :global(:root[data-win10="true"]) .sort-pill {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
   .hero-thumb {
     width: 112px;
     height: 112px;
@@ -980,8 +990,6 @@
     padding: 10px 14px;
     border-radius: 18px;
     background: var(--bg-card);
-    backdrop-filter: var(--glass-blur-soft);
-    -webkit-backdrop-filter: var(--glass-blur-soft);
     border: 1px solid var(--glass-border);
     color: var(--text-primary);
     text-align: left;

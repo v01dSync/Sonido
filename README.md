@@ -109,8 +109,9 @@ Designed for both everyday listening and audiophile tuning, Sonido brings togeth
     <td width="50%" valign="top">
 
 #### Lyrics & Cinema Stage
-- Word- and syllable-level synced lyrics with multi-provider switching
-- One-click **Romanize** transliteration (offline phonetic & CJK support)
+- Word- and syllable-level synced lyrics with multi-provider switching &amp; feathered song-color word glow
+- One-click **Romanize** transliteration &amp; matra-safe Devanagari/Indic/CJK rendering
+- Continuous fluid word-lift &amp; wobble sweep (including proportional word sweep for line-synced tracks)
 - Click-any-line seek, live timing offset (`-0.25s` / `+0.25s`), and `.lrc` support
 - Always-on-top floating desktop lyrics overlay with click-through lock
 - Fullscreen **Cinema Stage** (`Constellation`, `Editorial`, `Messages`, and `Code IDE`)
@@ -121,9 +122,9 @@ Designed for both everyday listening and audiophile tuning, Sonido brings togeth
 #### Library & Accounts
 - **YouTube Music** account sync for playlists, liked songs, and quick picks
 - **Spotify** integration + direct playlist, album, and track link import
-- Blended cross-provider **Home** speed dial & taste recommendations
+- Blended cross-provider **Home** speed dial &amp; taste recommendations with **Refresh Discover** button
+- Multi-provider **Discover** search (**YouTube Music All + Songs**, **JioSaavn**, **iTunes**) with original-first ranking &amp; official studio audio (`ATV`) matching
 - Configurable offline storage cap with automatic least-heard cleanup
-- Unified **Discover** search with source filtering and quick queue actions
 
 </td>
   </tr>
@@ -144,7 +145,7 @@ Designed for both everyday listening and audiophile tuning, Sonido brings togeth
 - Fullscreen **Artist Backdrop Stage** (Liquid Glass) &amp; **Duotone Horizon** (Material 3) with wavy seekbar, capsule EQ bars, vertical volume slider, and auto-hiding controls
 - Custom **image, GIF, and looping video (`.mp4`/`.webm`)** backgrounds with proportional blur control (`0–100%`)
 - Multi-monitor **Edge Glow** perimeter overlay (Follow App / All / Specific Monitor)
-- **Low-End Smooth Mode** to conserve GPU/CPU on lighter systems
+- **Low-End Smooth Mode** &amp; automatic **Windows 10 / 11** compositor tuning (plus fluid inertial scrolling &amp; **`F`** Now Playing fullscreen shortcut)
 - Collapsible minimal icon sidebar &amp; floating pill dock
 
 </td>
@@ -232,10 +233,12 @@ Sonido is a non-commercial desktop client developed for personal and educational
 
 <div align="center">
 
-### Special Thanks
+### Contributors
 
-**[theogshinigami](https://github.com/theogshinigami)** — *UI &amp; Feature Auditor*
+<a href="https://github.com/v01dSync/Sonido/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=v01dSync/Sonido" alt="Sonido Contributors" />
+</a>
 
-<sub>Built with Rust &bull; Tauri v2 &bull; Svelte 5 &bull; Beta (PRs &amp; Issues Closed)</sub>
+<sub>Automatically updated with everyone who contributes to Sonido &bull; Built with Rust &bull; Tauri v2 &bull; Svelte 5 &bull; Beta (PRs &amp; Issues Closed)</sub>
 
 </div>

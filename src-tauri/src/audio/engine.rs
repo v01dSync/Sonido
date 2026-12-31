@@ -557,17 +557,25 @@ impl AudioEngine {
             return Vec::new();
         };
 
-        devs.filter_map(|d| {
-            let name = d.name().ok()?;
+        let mut list: Vec<AudioDeviceInfo> = Vec::new();
+        for d in devs {
+            let Ok(name) = d.name() else {
+                continue;
+            };
             let is_default = default_name.as_deref() == Some(name.as_str());
             let is_active = name == active_name;
-            Some(AudioDeviceInfo {
-                name,
-                is_default,
-                is_active,
-            })
-        })
-        .collect()
+            if let Some(existing) = list.iter_mut().find(|item| item.name == name) {
+                existing.is_default |= is_default;
+                existing.is_active |= is_active;
+            } else {
+                list.push(AudioDeviceInfo {
+                    name,
+                    is_default,
+                    is_active,
+                });
+            }
+        }
+        list
     }
 
     pub fn reopen_output_device(&self, preferred_name: Option<String>) -> Result<Vec<AudioDeviceInfo>, String> {

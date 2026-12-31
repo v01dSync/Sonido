@@ -96,9 +96,83 @@
   }: Props = $props();
 
   const isDuotone = $derived(uiStyle === "solid");
+  const songM3Palette = $derived(deriveM3SongPalette(palette.hexes));
   const duotoneVars = $derived(
-    isDuotone ? buildDuotoneCssVars(deriveM3SongPalette(palette.hexes)) : "",
+    isDuotone ? buildDuotoneCssVars(songM3Palette) : "",
   );
+  const stageVars = $derived(
+    isDuotone
+      ? duotoneVars
+      : `--lg-accent: ${songM3Palette.dark.accent}; --lg-glow: ${songM3Palette.dark.accent}; --lg-glow-soft: ${songM3Palette.dark.tint1};`,
+  );
+
+  interface DisplayWord {
+    text: string;
+    startMs: number;
+    endMs: number;
+  }
+
+  function effectiveWordsForLine(line: { text: string; startMs: number; endMs: number; words: DisplayWord[] }): DisplayWord[] {
+    if (line.words.length > 0) return line.words;
+    const tokens = line.text.trim().split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) return [];
+    const span = Math.max(400, line.endMs - line.startMs);
+    const weights = tokens.map((t) => Math.max(2, t.length));
+    const totalWeight = weights.reduce((a, b) => a + b, 0);
+    let cursor = line.startMs;
+    return tokens.map((text, idx) => {
+      const slice = (weights[idx] / totalWeight) * span;
+      const startMs = cursor;
+      const endMs = idx === tokens.length - 1 ? line.startMs + span : cursor + slice;
+      cursor = endMs;
+      return { text, startMs, endMs };
+    });
+  }
+
+  function wordMotionEnvelope(progress: number): number {
+    if (progress <= 0.001 || progress >= 0.999) return 0;
+    // Smooth cosine ease-in over first 22%, full float in middle, smooth ease-out over last 28%
+    if (progress < 0.22) {
+      const t = progress / 0.22;
+      return 0.5 - 0.5 * Math.cos(t * Math.PI);
+    }
+    if (progress > 0.72) {
+      const t = (1 - progress) / 0.28;
+      return 0.5 - 0.5 * Math.cos(t * Math.PI);
+    }
+    return 1;
+  }
+
+  function sweepStyle(progress: number, posMs: number, wordIdx: number): string {
+    if (progress <= 0.001) {
+      return "--wp-a: 0%; --wp-b: 0%; --wp-c: 0%; --mask-a: 0%; --mask-b: 0%; --glow-op: 0; transform: translate3d(0, 0, 0) scale(1) rotate(0deg);";
+    }
+    if (progress >= 0.999) {
+      return "--wp-a: 100%; --wp-b: 100%; --wp-c: 100%; --mask-a: 100%; --mask-b: 100%; --glow-op: 0.42; transform: translate3d(0, 0, 0) scale(1) rotate(0deg);";
+    }
+    const p = progress * 100;
+    // Soft feathered leading edge so the glow never cuts sharply or lights the end early
+    const a = Math.max(0, p - 10);
+    const c = Math.min(100, p + 6);
+    const maskA = Math.max(0, p - 14);
+    const maskB = Math.min(100, p + 8);
+    const env = wordMotionEnvelope(progress);
+    const glowOp = 0.4 + env * 0.6;
+
+    if (lowEndMode) {
+      const liftY = -2.2 * env;
+      const sc = 1 + 0.03 * env;
+      return `--wp-a: ${a.toFixed(1)}%; --wp-b: ${p.toFixed(1)}%; --wp-c: ${c.toFixed(1)}%; --mask-a: 0%; --mask-b: 0%; --glow-op: 0; transform: translate3d(0, ${liftY.toFixed(2)}px, 0) scale(${sc.toFixed(3)});`;
+    }
+
+    // Continuous fluid float + sway multiplied by smooth ease-in/ease-out envelope (zero snap!)
+    const phase = posMs * 0.0062 + wordIdx * 1.15;
+    const swayDeg = Math.sin(phase) * 1.45 * env;
+    const bobPx = (-6.0 + Math.cos(phase * 1.35) * 1.15) * env;
+    const sc = 1 + (0.09 + Math.sin(phase * 0.9) * 0.015) * env;
+    return `--wp-a: ${a.toFixed(1)}%; --wp-b: ${p.toFixed(1)}%; --wp-c: ${c.toFixed(1)}%; --mask-a: ${maskA.toFixed(1)}%; --mask-b: ${maskB.toFixed(1)}%; --glow-op: ${glowOp.toFixed(2)}; transform: translate3d(0, ${bobPx.toFixed(2)}px, 0) scale(${sc.toFixed(3)}) rotate(${swayDeg.toFixed(2)}deg);`;
+  }
+
   const DUOTONE_BAR_COUNT = 18;
   const DUOTONE_BAR_INDICES = Array.from({ length: DUOTONE_BAR_COUNT }, (_, i) => i);
   let duotoneBarEls: (HTMLSpanElement | null)[] = new Array(DUOTONE_BAR_COUNT).fill(null);
@@ -461,7 +535,7 @@
   class:controls-hidden={!controlsVisible}
   class:low-end={lowEndMode}
   bind:this={stageEl}
-  style={duotoneVars}
+  style={stageVars}
   aria-label="Now Playing Stage"
 >
   {#if isDuotone}
@@ -520,7 +594,7 @@
             type="button"
             class="dh-icon-btn"
             onclick={onToggleFullscreen}
-            title={isFullscreen ? "Exit Fullscreen" : "Enter Fullscreen"}
+            title={isFullscreen ? "Exit Fullscreen (F)" : "Enter Fullscreen (F)"}
             aria-label={isFullscreen ? "Exit Fullscreen" : "Enter Fullscreen"}
           >
             {#if isFullscreen}
@@ -629,10 +703,16 @@
                   }
                 }}
               >
-                {#if isActive && line.words.length > 0 && !isPlain}
-                  {#each line.words as word, wi (wi)}
+                {#if isActive && !isPlain}
+                  {#each effectiveWordsForLine(line) as word, wi (wi)}
                     {@const wp = wordSweepProgress(word, effPosMs)}
-                    <span class="dh-sw-word" style={`--wp: ${(wp * 100).toFixed(1)}%;`}>{word.text}</span>
+                    <span
+                      class="dh-sw-word"
+                      class:singing={wp > 0.001 && wp < 0.999}
+                      class:sung={wp >= 0.999}
+                      data-word={word.text}
+                      style={sweepStyle(wp, effPosMs, wi)}
+                    >{word.text}</span>
                   {/each}
                 {:else}
                   {line.text}
@@ -834,7 +914,7 @@
           type="button"
           class="chrome-icon-btn"
           onclick={onToggleFullscreen}
-          title={isFullscreen ? "Exit Fullscreen" : "Enter Fullscreen"}
+          title={isFullscreen ? "Exit Fullscreen (F)" : "Enter Fullscreen (F)"}
           aria-label={isFullscreen ? "Exit Fullscreen" : "Enter Fullscreen"}
         >
           {#if isFullscreen}
@@ -1054,10 +1134,16 @@
                   }
                 }}
               >
-                {#if isActive && line.words.length > 0 && !isPlain}
-                  {#each line.words as word, wi (wi)}
+                {#if isActive && !isPlain}
+                  {#each effectiveWordsForLine(line) as word, wi (wi)}
                     {@const wp = wordSweepProgress(word, effPosMs)}
-                    <span class="sw-word" style={`--wp: ${(wp * 100).toFixed(1)}%;`}>{word.text}</span>
+                    <span
+                      class="sw-word"
+                      class:singing={wp > 0.001 && wp < 0.999}
+                      class:sung={wp >= 0.999}
+                      data-word={word.text}
+                      style={sweepStyle(wp, effPosMs, wi)}
+                    >{word.text}</span>
                   {/each}
                 {:else}
                   {line.text}
@@ -1303,6 +1389,8 @@
   }
 
   .vert-slider {
+    -webkit-appearance: slider-vertical;
+    appearance: slider-vertical;
     writing-mode: vertical-lr;
     direction: rtl;
     width: 16px;
@@ -1477,6 +1565,7 @@
     text-align: right;
     min-width: 0;
     padding-left: 16px;
+    overflow: visible;
   }
 
   .interlude-dots {
@@ -1510,22 +1599,29 @@
 
   .lyrics-viewport {
     position: relative;
-    width: 100%;
-    height: min(62vh, 520px);
+    width: calc(100% + 120px);
+    margin: 0 -60px;
+    height: min(64vh, 540px);
     overflow: hidden;
-    -webkit-mask-image: linear-gradient(180deg, transparent 0%, black 18%, black 80%, transparent 100%);
-    mask-image: linear-gradient(180deg, transparent 0%, black 18%, black 80%, transparent 100%);
-    contain: layout paint;
+    -webkit-mask-image:
+      linear-gradient(180deg, transparent 0%, #000 18%, #000 82%, transparent 100%),
+      linear-gradient(90deg, transparent 0%, #000 52px, #000 calc(100% - 52px), transparent 100%);
+    -webkit-mask-composite: source-in;
+    mask-image:
+      linear-gradient(180deg, transparent 0%, #000 18%, #000 82%, transparent 100%),
+      linear-gradient(90deg, transparent 0%, #000 52px, #000 calc(100% - 52px), transparent 100%);
+    mask-composite: intersect;
+    contain: layout;
   }
 
   .lyrics-stack {
     display: flex;
     flex-direction: column;
     align-items: flex-end;
-    gap: 18px;
-    max-width: 680px;
+    gap: 20px;
+    max-width: 760px;
     margin-left: auto;
-    padding: 8px 4px 8px 16px;
+    padding: 36px 68px 36px 68px;
     will-change: transform;
     transition: transform 0.46s cubic-bezier(0.22, 1, 0.36, 1);
   }
@@ -1539,8 +1635,8 @@
     text-align: right;
     font-size: clamp(1.32rem, 2.25vw, 2.05rem);
     font-weight: 800;
-    line-height: 1.24;
-    letter-spacing: -0.025em;
+    line-height: 1.38;
+    letter-spacing: -0.02em;
     color: rgba(255, 255, 255, 0.86);
     opacity: 0.34;
     text-shadow: 0 2px 14px rgba(0, 0, 0, 0.45);
@@ -1551,7 +1647,8 @@
     display: flex;
     flex-wrap: wrap;
     justify-content: flex-end;
-    gap: 0.26em;
+    row-gap: 0.12em;
+    column-gap: 0.26em;
   }
 
   .st-lyric.prev {
@@ -1569,18 +1666,90 @@
     will-change: transform, opacity;
   }
 
-  .sw-word {
+  .sw-word,
+  .dh-sw-word {
+    position: relative;
+    z-index: 0;
     display: inline-block;
+    /* Expand paint box above & below so Devanagari/Indic matras, Arabic diacritics, and tall ascenders never clip */
+    padding: 0.22em 0.08em 0.18em;
+    margin: -0.22em -0.08em -0.18em;
     color: transparent;
-    background-image: linear-gradient(
-      90deg,
-      #ffffff 0%,
-      #ffffff var(--wp, 0%),
-      rgba(255, 255, 255, 0.42) var(--wp, 0%),
-      rgba(255, 255, 255, 0.42) 100%
-    );
+    text-shadow: none;
     -webkit-background-clip: text;
     background-clip: text;
+    transform-origin: center bottom;
+    transform: translate3d(0, 0, 0) scale(1) rotate(0deg);
+    transition: transform 0.36s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .sw-word {
+    background-image: linear-gradient(
+      90deg,
+      var(--lg-accent, #ffffff) 0%,
+      var(--lg-accent, #ffffff) var(--wp-a, 0%),
+      #ffffff var(--wp-b, 0%),
+      rgba(255, 255, 255, 0.26) var(--wp-c, 0%),
+      rgba(255, 255, 255, 0.26) 100%
+    );
+  }
+
+  /* True soft per-glyph bloom aligned pixel-for-pixel with .sw-word padding (zero matra offset or box edge!) */
+  .sw-word::before,
+  .dh-sw-word::before {
+    content: attr(data-word);
+    position: absolute;
+    inset: 0;
+    padding: inherit;
+    z-index: -1;
+    color: transparent;
+    pointer-events: none;
+    white-space: nowrap;
+    overflow: visible;
+    opacity: var(--glow-op, 0);
+    -webkit-mask-image: linear-gradient(
+      90deg,
+      #000 0%,
+      #000 var(--mask-a, 0%),
+      transparent var(--mask-b, 0%)
+    );
+    mask-image: linear-gradient(
+      90deg,
+      #000 0%,
+      #000 var(--mask-a, 0%),
+      transparent var(--mask-b, 0%)
+    );
+    transition: opacity 0.38s ease;
+  }
+
+  .sw-word.sung::before,
+  .dh-sw-word.sung::before {
+    -webkit-mask-image: none;
+    mask-image: none;
+  }
+
+  .sw-word::before {
+    text-shadow:
+      0 0 10px var(--lg-glow, #ffffff),
+      0 0 22px var(--lg-glow-soft, rgba(255, 255, 255, 0.38)),
+      0 0 36px var(--lg-glow-soft, rgba(255, 255, 255, 0.22));
+  }
+
+  /* Live 60Hz JS-driven transform must have zero lag while singing; settles fluidly via CSS when done */
+  .sw-word.singing,
+  .dh-sw-word.singing {
+    will-change: transform;
+    transition: none;
+  }
+
+  .sw-word.sung,
+  .dh-sw-word.sung {
+    transition: transform 0.45s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .low-end .sw-word::before,
+  .low-end .dh-sw-word::before {
+    display: none;
   }
 
   /* Bottom-left track metadata with readability scrim over bright spectrum bars */
@@ -1910,6 +2079,8 @@
   }
 
   .dh-vert-slider {
+    -webkit-appearance: slider-vertical;
+    appearance: slider-vertical;
     writing-mode: vertical-lr;
     direction: rtl;
     width: 16px;
@@ -1931,6 +2102,7 @@
     justify-content: center;
     text-align: left;
     min-width: 0;
+    overflow: visible;
   }
 
   .dh-dots span {
@@ -1953,8 +2125,8 @@
     align-items: flex-start;
     margin-left: 0;
     margin-right: auto;
-    padding: 8px 16px 8px 4px;
-    max-width: 660px;
+    padding: 36px 68px 36px 68px;
+    max-width: 760px;
   }
 
   .dh-lyric {
@@ -1982,17 +2154,36 @@
   }
 
   .dh-sw-word {
-    display: inline-block;
-    color: transparent;
     background-image: linear-gradient(
       90deg,
       var(--dh-accent) 0%,
-      var(--dh-accent) var(--wp, 0%),
-      var(--dh-muted) var(--wp, 0%),
+      var(--dh-accent) var(--wp-a, 0%),
+      #ffffff var(--wp-b, 0%),
+      var(--dh-muted) var(--wp-c, 0%),
       var(--dh-muted) 100%
     );
-    -webkit-background-clip: text;
-    background-clip: text;
+  }
+
+  .dh-sw-word::before {
+    text-shadow:
+      0 0 10px var(--dh-accent),
+      0 0 22px var(--dh-tint-1, var(--dh-accent)),
+      0 0 36px var(--dh-tint-2, var(--dh-accent));
+  }
+
+  :global(:root[data-theme="light"]) .dh-sw-word {
+    background-image: linear-gradient(
+      90deg,
+      var(--dh-accent) 0%,
+      var(--dh-accent) var(--wp-a, 0%),
+      var(--dh-accent) var(--wp-b, 0%),
+      var(--dh-muted) var(--wp-c, 0%),
+      var(--dh-muted) 100%
+    );
+  }
+
+  :global(:root[data-theme="light"]) .dh-sw-word::before {
+    text-shadow: 0 0 10px var(--dh-tint-1, var(--dh-accent));
   }
 
   .dh-meta {

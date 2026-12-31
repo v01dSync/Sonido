@@ -9,6 +9,7 @@ mod visuals;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use serde::Serialize;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, Manager, State, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
@@ -441,6 +442,67 @@ fn save_custom_background(
 #[tauri::command]
 fn clear_custom_background(state: State<'_, AppState>) {
     remove_custom_bg_files(&state.bg_dir);
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WindowsOsInfo {
+    is_windows: bool,
+    is_win10: bool,
+    is_win11: bool,
+    build: u32,
+}
+
+#[cfg(target_os = "windows")]
+fn detect_windows_os_info() -> WindowsOsInfo {
+    #[repr(C)]
+    struct RtlOsVersionInfoW {
+        dw_os_version_info_size: u32,
+        dw_major_version: u32,
+        dw_minor_version: u32,
+        dw_build_number: u32,
+        dw_platform_id: u32,
+        sz_csd_version: [u16; 128],
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn RtlGetVersion(lp_version_information: *mut RtlOsVersionInfoW) -> i32;
+    }
+
+    let mut info = RtlOsVersionInfoW {
+        dw_os_version_info_size: std::mem::size_of::<RtlOsVersionInfoW>() as u32,
+        dw_major_version: 0,
+        dw_minor_version: 0,
+        dw_build_number: 0,
+        dw_platform_id: 0,
+        sz_csd_version: [0; 128],
+    };
+    let status = unsafe { RtlGetVersion(&mut info) };
+    let build = if status == 0 { info.dw_build_number } else { 0 };
+    let is_win11 = build >= 22000;
+    let is_win10 = build >= 10240 && build < 22000;
+    WindowsOsInfo {
+        is_windows: true,
+        is_win10,
+        is_win11,
+        build,
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn detect_windows_os_info() -> WindowsOsInfo {
+    WindowsOsInfo {
+        is_windows: false,
+        is_win10: false,
+        is_win11: false,
+        build: 0,
+    }
+}
+
+#[tauri::command]
+fn get_windows_info() -> WindowsOsInfo {
+    detect_windows_os_info()
 }
 
 #[tauri::command]
@@ -1681,6 +1743,9 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
+            if let Some(main_win) = app.get_webview_window("main") {
+                let _ = main_win.set_zoom(0.84);
+            }
             media.init(app.handle());
             let cipher_app = app.handle().clone();
             crate::sources::puller::register_ytm_cipher_emitter(move |req| {
@@ -1889,6 +1954,7 @@ pub fn run() {
             clear_custom_background,
             get_lyrics_config,
             set_lyrics_config,
+            get_windows_info,
             get_monitors,
             get_audio_devices,
             set_audio_device,

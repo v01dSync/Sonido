@@ -244,7 +244,7 @@ pub fn apply_glow_window(app: &AppHandle, config: &GlowConfig) -> Result<Vec<Str
         let pos = *target_monitor.position();
         let full_size = *target_monitor.size();
         let scale = target_monitor.scale_factor();
-        // 1px shorter than full monitor height prevents Windows 11 DWM from promoting
+        // 1px shorter than full monitor height prevents Windows 10/11 DWM from promoting
         // the transparent overlay into an opaque fullscreen-optimized swapchain.
         let overlay_size = tauri::PhysicalSize::new(
             full_size.width,
