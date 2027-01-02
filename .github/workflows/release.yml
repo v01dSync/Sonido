@@ -50,7 +50,82 @@ jobs:
         run: npm run build
 
       - name: Run Rust unit tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $cargoOut = & cargo test --manifest-path src-tauri/Cargo.toml --lib --no-run --message-format=json
+          $buildExit = $LASTEXITCODE
+
+          $testExes = @()
+          foreach ($line in $cargoOut) {
+            if (-not $line -or -not $line.StartsWith("{")) { continue }
+            $msg = $line | ConvertFrom-Json
+            if ($msg.reason -eq "compiler-message" -and $msg.message.rendered) {
+              Write-Host $msg.message.rendered
+            } elseif ($msg.reason -eq "compiler-artifact" -and $msg.profile.test -and $msg.executable) {
+              $testExes += $msg.executable
+            }
+          }
+
+          if ($buildExit -ne 0) {
+            exit $buildExit
+          }
+          if ($testExes.Count -eq 0) {
+            throw "No Rust unit test executable found in cargo output."
+          }
+
+          # tray-icon pulls in muda -> TaskDialogIndirect (comctl32.dll v6).
+          # Embed a Common Controls v6 SxS manifest into the test binary so it launches on Windows.
+          $mt = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\mt.exe" -ErrorAction SilentlyContinue |
+            Where-Object { $_.Directory.Parent.Name -match '^\d+\.\d+\.\d+\.\d+$' } |
+            Sort-Object { [version]$_.Directory.Parent.Name } -Descending |
+            Select-Object -First 1
+          if (-not $mt) {
+            throw "Windows SDK mt.exe not found; cannot embed Common Controls v6 manifest into test binary."
+          }
+
+          $manifestPath = Join-Path $env:TEMP "sonido_test_comctl6.manifest"
+          @'
+          <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+          <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+            <dependency>
+              <dependentAssembly>
+                <assemblyIdentity
+                  type="win32"
+                  name="Microsoft.Windows.Common-Controls"
+                  version="6.0.0.0"
+                  processorArchitecture="*"
+                  publicKeyToken="6595b64144ccf1df"
+                  language="*"
+                />
+              </dependentAssembly>
+            </dependency>
+          </assembly>
+          '@ | Set-Content -Path $manifestPath -Encoding UTF8
+
+          try {
+            foreach ($exe in $testExes) {
+              Write-Host "Embedding Common Controls v6 manifest into $exe"
+              & $mt.FullName -nologo -manifest $manifestPath ("-outputresource:{0};#1" -f $exe)
+              if ($LASTEXITCODE -ne 0) {
+                throw "mt.exe failed with exit code $LASTEXITCODE for $exe"
+              }
+
+              Write-Host "Running $exe"
+              Push-Location "src-tauri"
+              try {
+                & $exe
+                if ($LASTEXITCODE -ne 0) {
+                  exit $LASTEXITCODE
+                }
+              } finally {
+                Pop-Location
+              }
+            }
+          } finally {
+            Remove-Item -Path $manifestPath -Force -ErrorAction SilentlyContinue
+          }
 
       - name: Prepare release version & updater signing config
         id: prep
