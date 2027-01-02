@@ -71,6 +71,10 @@ export interface DiscordRpcStatus {
   lastError: string | null;
 }
 
+export interface TrayConfig {
+  minimizeToTray: boolean;
+}
+
 export interface ColorPalette {
   primary: [number, number, number];
   secondary: [number, number, number];
@@ -188,14 +192,31 @@ export interface AccountsSummary {
   spotifyRedirectUri: string;
 }
 
+export type PlaylistProvider = "local" | "ytm" | "spotify";
+
 export interface PlaylistSummary {
   id: string;
-  provider: "ytm" | "spotify";
+  provider: PlaylistProvider;
   title: string;
   subtitle: string | null;
   coverUrl: string | null;
   trackCount: number;
   isLikedSongs: boolean;
+}
+
+export interface CreatePlaylistResult {
+  playlist: PlaylistSummary;
+  syncedLibrary: SyncedLibraryPayload;
+  localPlaylists: PlaylistSummary[];
+}
+
+export interface PlaylistMutationResult {
+  playlistId: string;
+  provider: PlaylistProvider;
+  trackCount: number;
+  added: boolean;
+  syncedLibrary: SyncedLibraryPayload;
+  localPlaylists: PlaylistSummary[];
 }
 
 export interface SyncedLibraryPayload {

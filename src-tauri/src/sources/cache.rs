@@ -11,7 +11,7 @@ use symphonia::core::io::MediaSource;
 
 use crate::models::{DownloadedTrackItem, TrackInfo};
 use crate::sources::puller::{
-    invalidate_visitor_data, resolve_audio_stream_for_video, ResolvedStream,
+    invalidate_visitor_data, resolve_audio_stream_for_video_with_options, ResolvedStream,
 };
 
 const DEFAULT_CACHE_LIMIT_BYTES: u64 = 1_610_612_736; // 1.50 GB (1536 MiB)
@@ -37,6 +37,8 @@ struct CacheEntry {
     pinned: bool,
     #[serde(default)]
     loudness_db: Option<f32>,
+    #[serde(default)]
+    bitrate_kbps: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -102,6 +104,8 @@ struct DownloadState {
     track: Mutex<Option<TrackInfo>>,
     aliases: Mutex<Vec<String>>,
     loudness_db: Mutex<Option<f32>>,
+    bitrate_kbps: Mutex<Option<u32>>,
+    allow_premium: AtomicBool,
     error: Mutex<Option<String>>,
     notify: Condvar,
     wait_lock: Mutex<()>,
@@ -557,6 +561,11 @@ impl AudioCacheManager {
         guard.entries.get(key)?.loudness_db
     }
 
+    pub fn get_cached_bitrate(&self, key: &str) -> Option<u32> {
+        let guard = self.manifest.lock().ok()?;
+        guard.entries.get(key)?.bitrate_kbps
+    }
+
     pub fn is_track_downloaded(&self, track: &TrackInfo) -> bool {
         let Ok(guard) = self.manifest.lock() else {
             return false;
@@ -793,6 +802,7 @@ impl AudioCacheManager {
         aliases: Vec<String>,
         pinned: bool,
         loudness_db: Option<f32>,
+        bitrate_kbps: Option<u32>,
     ) {
         if let Ok(mut guard) = self.manifest.lock() {
             let mut merged_aliases = guard
@@ -808,6 +818,8 @@ impl AudioCacheManager {
                 || guard.entries.get(key).map(|e| e.pinned).unwrap_or(false);
             let keep_loudness = loudness_db
                 .or_else(|| guard.entries.get(key).and_then(|e| e.loudness_db));
+            let keep_bitrate = bitrate_kbps
+                .or_else(|| guard.entries.get(key).and_then(|e| e.bitrate_kbps));
             let saved_track = track.map(|mut t| {
                 t.cached = true;
                 t
@@ -824,6 +836,7 @@ impl AudioCacheManager {
                     aliases: merged_aliases,
                     pinned: keep_pinned,
                     loudness_db: keep_loudness,
+                    bitrate_kbps: keep_bitrate,
                 },
             );
 
@@ -841,6 +854,7 @@ impl AudioCacheManager {
             None,
             Vec::new(),
             false,
+            None,
             None,
         );
     }
@@ -936,6 +950,7 @@ impl AudioCacheManager {
         let aliases = dl.aliases.lock().ok().map(|g| g.clone()).unwrap_or_default();
         let pinned = dl.pinned.load(Ordering::Acquire);
         let loudness_db = dl.loudness_db.lock().ok().and_then(|g| *g);
+        let bitrate_kbps = dl.bitrate_kbps.lock().ok().and_then(|g| *g);
         self.register_completed_with_meta(
             key,
             &final_name,
@@ -944,6 +959,7 @@ impl AudioCacheManager {
             aliases,
             pinned,
             loudness_db,
+            bitrate_kbps,
         );
         true
     }
@@ -984,6 +1000,19 @@ impl AudioCacheManager {
         resolved: &ResolvedStream,
         track: Option<TrackInfo>,
         force_save: bool,
+    ) -> Result<StreamPlayTarget, String> {
+        self.start_or_attach_with_quality(client, key, resolved, track, force_save, true)
+            .await
+    }
+
+    pub async fn start_or_attach_with_quality(
+        self: &Arc<Self>,
+        client: &reqwest::Client,
+        key: &str,
+        resolved: &ResolvedStream,
+        track: Option<TrackInfo>,
+        force_save: bool,
+        allow_premium: bool,
     ) -> Result<StreamPlayTarget, String> {
         if let Some(cached) = self.get_cached_path(key) {
             return Ok(StreamPlayTarget::CachedFile(cached));
@@ -1055,7 +1084,9 @@ impl AudioCacheManager {
             Ok(res) => res,
             Err(err) if err.is_forbidden => {
                 invalidate_visitor_data();
-                let refreshed = resolve_audio_stream_for_video(client, &video_id_owned).await?;
+                let refreshed =
+                    resolve_audio_stream_for_video_with_options(client, &video_id_owned, allow_premium)
+                        .await?;
                 active_url = refreshed.url;
                 active_headers = refreshed.headers;
                 active_content_len = refreshed.content_length;
@@ -1106,6 +1137,7 @@ impl AudioCacheManager {
                     initial_aliases,
                     force_save,
                     resolved.loudness_db,
+                    resolved.bitrate_kbps,
                 );
                 return Ok(StreamPlayTarget::CachedFile(final_path));
             }
@@ -1124,6 +1156,8 @@ impl AudioCacheManager {
             track: Mutex::new(track),
             aliases: Mutex::new(initial_aliases),
             loudness_db: Mutex::new(resolved.loudness_db),
+            bitrate_kbps: Mutex::new(resolved.bitrate_kbps),
+            allow_premium: AtomicBool::new(allow_premium),
             error: Mutex::new(None),
             notify: Condvar::new(),
             wait_lock: Mutex::new(()),
@@ -1194,8 +1228,12 @@ impl AudioCacheManager {
                     {
                         refreshes_used += 1;
                         invalidate_visitor_data();
-                        if let Ok(fresh) =
-                            resolve_audio_stream_for_video(&client_bg, &video_id_owned).await
+                        if let Ok(fresh) = resolve_audio_stream_for_video_with_options(
+                            &client_bg,
+                            &video_id_owned,
+                            dl_bg.allow_premium.load(Ordering::Acquire),
+                        )
+                        .await
                         {
                             let len_matches = match (total_opt, fresh.content_length) {
                                 (Some(a), Some(b)) => a == b,
@@ -1204,6 +1242,11 @@ impl AudioCacheManager {
                             if len_matches {
                                 url_bg = fresh.url;
                                 headers_bg = fresh.headers;
+                                if fresh.bitrate_kbps.is_some() {
+                                    if let Ok(mut bg) = dl_bg.bitrate_kbps.lock() {
+                                        *bg = fresh.bitrate_kbps;
+                                    }
+                                }
                                 continue;
                             }
                         }
@@ -1456,6 +1499,8 @@ mod tests {
             track: Mutex::new(Some(tr.clone())),
             aliases: Mutex::new(build_track_aliases(&tr, "vid1")),
             loudness_db: Mutex::new(None),
+            bitrate_kbps: Mutex::new(Some(256)),
+            allow_premium: AtomicBool::new(true),
             error: Mutex::new(None),
             notify: Condvar::new(),
             wait_lock: Mutex::new(()),
@@ -1471,6 +1516,7 @@ mod tests {
         // Play 3 MUST promote and make Spotify track resolvable offline
         assert!(mgr.record_qualified_listen("vid1", Some(&tr), 35_000));
         assert!(mgr.is_track_downloaded(&tr));
+        assert_eq!(mgr.get_cached_bitrate("vid1"), Some(256));
         let found = mgr.find_downloaded_track(&tr);
         assert!(found.is_some());
 
@@ -1499,6 +1545,8 @@ mod tests {
             track: Mutex::new(None),
             aliases: Mutex::new(Vec::new()),
             loudness_db: Mutex::new(None),
+            bitrate_kbps: Mutex::new(None),
+            allow_premium: AtomicBool::new(true),
             error: Mutex::new(None),
             notify: Condvar::new(),
             wait_lock: Mutex::new(()),
@@ -1514,6 +1562,38 @@ mod tests {
         // Unknown EOF -> returns WouldBlock immediately
         let end_err = src.seek(SeekFrom::End(0)).unwrap_err();
         assert_eq!(end_err.kind(), std::io::ErrorKind::WouldBlock);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preserves_ytm_premium_256k_bitrate_across_reload() {
+        let dir = std::env::temp_dir().join("sonido_premium_256k_cache_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let tr = sample_track("t141", "ytm", "vid141", "Safar", "Bayaan");
+        fs::write(dir.join("vid141.m4a"), vec![7u8; 256]).unwrap();
+
+        {
+            let mgr = AudioCacheManager::new(dir.clone());
+            mgr.register_completed_with_meta(
+                "vid141",
+                "vid141.m4a",
+                256,
+                Some(tr.clone()),
+                build_track_aliases(&tr, "vid141"),
+                true,
+                Some(-1.5),
+                Some(259),
+            );
+        }
+
+        // Reload manifest from disk and verify itag 141 bitrate + loudness persist
+        let reloaded = AudioCacheManager::new(dir.clone());
+        assert_eq!(reloaded.get_cached_bitrate("vid141"), Some(259));
+        assert_eq!(reloaded.get_cached_loudness("vid141"), Some(-1.5));
+        assert!(reloaded.get_cached_path("vid141").is_some());
 
         let _ = fs::remove_dir_all(&dir);
     }

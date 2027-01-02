@@ -2,21 +2,22 @@
 
 ## Latest Release
 
-### Windows 10 & 11 Compatibility, Stability & UI Scale
-- Fixed **Settings** failing to open on **Windows 10** (`each_key_duplicate` crash caused by duplicate WASAPI audio device names): deduplicated output devices in Rust (`list_output_devices`) and switched to index-safe Svelte keys across **Settings**, **Audio Output**, **Queue**, and **Discover**.
-- Added accurate `RtlGetVersion` Windows 10 vs. Windows 11 detection (`winCompat.ts`): tuned lighter Liquid Glass blurs on Windows 10 while keeping Windows 11 at full `blur(36px)`, removed heavy nested `backdrop-filter` passes inside scrollable cards/rows, removed `will-change: scroll-position`, capped backdrop blur on Windows 10, made the sidebar/topbar DPI-safe, added vertical slider fallbacks, and set `ES2020 / Chrome95 / Edge95` build targets.
-- Added global UI error/rejection reporting, crisp inline SVG Settings icon, auto scroll-to-top on tab changes, and **84%** native WebView zoom for balanced desktop proportions.
+### System Tray, Mini-Player & Drag-and-Drop Queue Reordering
+- Added a native **Windows system tray icon** with live track tooltip, **Show / Hide Sonido**, **Play / Pause**, **Previous**, **Next**, **Mini Player**, **Close to System Tray** toggle (OFF by default, persisted in `tray_config.json`), and **Quit Sonido**.
+- Added a sleek, compact always-on-top **Mini-Player mode** (`392×128`) with draggable header, album art, clickable progress bar, playback controls, **Expand** (restores previous size & zoom), and **Hide to Tray**.
+- Added smooth pointer-based **drag-and-drop queue reordering** (`⋮⋮` handle, glowing drop line, edge auto-scroll, `Alt+↑`/`↓` support) that preserves the active song and re-stages gapless/crossfade transitions.
+- Fixed **YTM Premium `256 kbps` (`itag 141`)** quality propagation across HTTP `403` refreshes, `prefetch_track`, and `download_track`, and persisted `bitrate_kbps` in the cache manifest.
 
-### Multi-Provider Search & Official Audio Matching
-- Replaced single-provider search with a **4-provider concurrent search & ranking engine** (**YouTube Music All** with Top Result card, **YouTube Music Songs** with fixed `params`, **JioSaavn** with `play_count` + `500×500` covers, and **iTunes**), heavily filtering karaoke, slowed+reverb, covers, and phonk noise so originals like *One Dance* rank #1.
-- Added **`musicVideoType` official-audio matching** (`ATV` studio audio > `OMV` official MV > `UGC`), preserved bilingual titles (e.g. *オトノケ - Otonoke*), enforced strict title gating + artist/duration/cover penalties (including Japanese karaoke/cover tags), respected explicit cover/remix/live targets, and enforced `MIN_PLAYBACK_MATCH_SCORE` on fallback retries.
+### Custom & Two-Way Synced Playlists (Local / YouTube Music / Spotify)
+- Added a unified **Create Playlist** & **Add to Playlist** modal supporting **Local** (offline mix with rename/delete/remove), **YouTube Music** (InnerTube create/add/remove), and **Spotify** (`playlist-modify-*` scopes, `spclient` fallback + rootlist pinning on HTTP `429`, silent hidden WebView2 token refresh, `/items` endpoint support, and cross-service track matching).
+- Added **My Playlists** tab, **+ New Playlist** button, **`+`** Add-to-Playlist buttons across Queue, Downloads, Playlists & Search, and filtered **Liked Songs** out of the picker.
 
-### Now Playing Lyrics Glow, Fluid Scrolling & Home Refresh
-- Upgraded **Now Playing** word-sweep lyrics in both **Liquid Glass** (song-color themed) and **Material 3 Duotone Horizon** with feathered per-glyph glow clipped softly to the live playhead, proportional word-by-word sweeps for line-synced tracks, continuous zero-snap cosine-envelope lift & wobble, generous padding (zero box clipping), and Devanagari/Indic matra-safe bounds (`line-height: 1.38`).
-- Added global frame-rate-independent **inertial smooth scrolling** (`smoothScroll.ts`) across every view, list, sidebar, popover, modal, and horizontal shelf (preserving trackpad gestures, scrollbar drags, and Low-End mode).
-- Added **`F`** fullscreen toggle shortcut scoped to **Now Playing**.
-- Added an always-visible **Refresh Discover** button in the **Home** header that refreshes recommendations + active search and reshuffles **Speed dial** and **Mixes** with fresh `tastePicks`.
+### Multi-Provider Word/Syllable Lyrics & Now Playing Settings Popover
+- Added **PaxSenix (Apple TTML)**, **LRC Red (Word TTML)**, **KuGou (Syllable KRC)**, **SimpMusic** (exact YouTube `videoId`), **QQ Music**, live **LyricsPlus (`binimum.org`)** mirror, and optional **Musixmatch Richsync** (user token), all guarded by strict **edition parity & duration-tolerance matching** (`score_lyrics_match` + timeline validation).
+- Added automatic **lyrics timing offset reset** whenever the song changes.
+- Added a compact **Now Playing Settings popover** (frosted glassmorphic in **Liquid Glass**, dynamic song-color M3 themed in **Duotone Horizon**) with an expandable drawer-style **Provider** picker, **Refresh**, **Romanize Lyrics** toggle, **Timing Offset**, and Stage view shortcuts.
+- Refreshed `README.md` features, **Now Playing** screenshot, and `docs/banner.png`.
 
 ## Previous Updates
+- **Windows 10 & 11 Compatibility, Multi-Provider Search & Fluid Lyrics Glow:** Fixed Windows 10 Settings crash (`each_key_duplicate`), added `RtlGetVersion` compositor tuning & 84% zoom, 4-provider search with official audio matching, feathered song-color Hindi matra-safe lyrics glow, fluid inertial scrolling, **`F`** fullscreen shortcut, and Home **Refresh Discover** button.
 - **Material 3 Duotone Horizon Stage & Dynamic Song-Color Theme:** Added the full-screen Duotone Horizon stage (two-tone portrait, 18 GPU `scaleY` capsule EQ bars, wavy seekbar, squircle Play/Pause), dynamic song-color theming across M3 Now Playing & shell, **Listen on Sonido** Discord RPC button, **Buy Me a Chai** Support card & badge, and refreshed README/banner.
-- **Minor Update & Bug Fixes:** Fixed custom image/video backgrounds shifting left when **Background Blur** is set between `1%` and `100%`, and switched to smooth centered proportional overscaling (`1.000` → `1.200`).

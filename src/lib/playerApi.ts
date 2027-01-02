@@ -4,6 +4,7 @@ import type {
   AudioDeviceInfo,
   AudioFrame,
   ColorPalette,
+  CreatePlaylistResult,
   CustomBackgroundInfo,
   DiscordRpcConfig,
   DiscordRpcStatus,
@@ -17,10 +18,14 @@ import type {
   MuzoStatus,
   PlaybackConfig,
   PlaybackSnapshot,
+  PlaylistMutationResult,
+  PlaylistProvider,
+  PlaylistSummary,
   ResolverStatus,
   SearchSourceMode,
   SyncedLibraryPayload,
   TrackInfo,
+  TrayConfig,
 } from "./types";
 
 export async function subscribeAudioFrames(onFrame: (frame: AudioFrame) => void): Promise<void> {
@@ -124,10 +129,63 @@ export function disconnectYtmAccount(): Promise<SyncedLibraryPayload> {
 }
 
 export function getPlaylistTracks(
-  provider: "ytm" | "spotify",
+  provider: PlaylistProvider,
   playlistId: string,
 ): Promise<TrackInfo[]> {
   return invoke<TrackInfo[]>("get_playlist_tracks", { provider, playlistId });
+}
+
+export function getLocalPlaylists(): Promise<PlaylistSummary[]> {
+  return invoke<PlaylistSummary[]>("get_local_playlists");
+}
+
+export function createPlaylist(params: {
+  provider: PlaylistProvider;
+  title: string;
+  description?: string;
+  isPublic?: boolean;
+}): Promise<CreatePlaylistResult> {
+  return invoke<CreatePlaylistResult>("create_playlist", {
+    provider: params.provider,
+    title: params.title,
+    description: params.description ?? null,
+    isPublic: params.isPublic ?? false,
+  });
+}
+
+export function renameLocalPlaylist(
+  playlistId: string,
+  title: string,
+): Promise<PlaylistSummary[]> {
+  return invoke<PlaylistSummary[]>("rename_local_playlist", { playlistId, title });
+}
+
+export function deleteLocalPlaylist(playlistId: string): Promise<PlaylistSummary[]> {
+  return invoke<PlaylistSummary[]>("delete_local_playlist", { playlistId });
+}
+
+export function addTrackToPlaylist(
+  provider: PlaylistProvider,
+  playlistId: string,
+  track: TrackInfo,
+): Promise<PlaylistMutationResult> {
+  return invoke<PlaylistMutationResult>("add_track_to_playlist", {
+    provider,
+    playlistId,
+    track,
+  });
+}
+
+export function removeTrackFromPlaylist(
+  provider: PlaylistProvider,
+  playlistId: string,
+  track: TrackInfo,
+): Promise<PlaylistMutationResult> {
+  return invoke<PlaylistMutationResult>("remove_track_from_playlist", {
+    provider,
+    playlistId,
+    track,
+  });
 }
 
 export function playTrack(track: TrackInfo): Promise<PlaybackSnapshot> {
@@ -242,6 +300,22 @@ export function getDiscordRpcStatus(): Promise<DiscordRpcStatus> {
 
 export function setDiscordRpcConfig(config: DiscordRpcConfig): Promise<DiscordRpcStatus> {
   return invoke<DiscordRpcStatus>("set_discord_rpc_config", { config });
+}
+
+export function getTrayConfig(): Promise<TrayConfig> {
+  return invoke<TrayConfig>("get_tray_config");
+}
+
+export function setTrayConfig(config: TrayConfig): Promise<TrayConfig> {
+  return invoke<TrayConfig>("set_tray_config", { config });
+}
+
+export function setMiniPlayer(enabled: boolean): Promise<boolean> {
+  return invoke<boolean>("set_mini_player", { enabled });
+}
+
+export function hideToTray(): Promise<void> {
+  return invoke<void>("hide_to_tray");
 }
 
 export function getGlowConfig(): Promise<GlowConfig> {

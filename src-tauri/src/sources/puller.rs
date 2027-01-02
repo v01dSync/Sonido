@@ -299,13 +299,6 @@ async fn probe_stream_past_1mb(client: &reqwest::Client, resolved: &ResolvedStre
     }
 }
 
-pub async fn resolve_audio_stream_for_video(
-    client: &reqwest::Client,
-    video_id: &str,
-) -> Result<ResolvedStream, String> {
-    resolve_audio_stream_for_video_with_options(client, video_id, true).await
-}
-
 pub async fn resolve_audio_stream_for_video_with_options(
     client: &reqwest::Client,
     video_id: &str,
@@ -379,13 +372,6 @@ pub async fn resolve_audio_stream_for_video_with_options(
     }
 
     Err(last_err)
-}
-
-pub async fn resolve_audio_stream(
-    client: &reqwest::Client,
-    track: &TrackInfo,
-) -> Result<ResolvedStream, String> {
-    resolve_audio_stream_with_options(client, track, true).await
 }
 
 pub async fn resolve_audio_stream_with_options(
@@ -1243,5 +1229,35 @@ mod tests {
                 Some(141)
             ))
         );
+    }
+
+    #[test]
+    fn web_remix_cipher_picker_prefers_itag_141_over_140() {
+        let sample = json!({
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "itag": 140,
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "bitrate": 129500,
+                        "contentLength": "2687663",
+                        "signatureCipher": "s=abc140&sp=sig&url=https%3A%2F%2Fcdn.example%2Fstd.m4a%3Fitag%3D140"
+                    },
+                    {
+                        "itag": 141,
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "bitrate": 259100,
+                        "contentLength": "5390000",
+                        "signatureCipher": "s=abc141&sp=sig&url=https%3A%2F%2Fcdn.example%2Fprem.m4a%3Fitag%3D141"
+                    }
+                ]
+            }
+        });
+        let picked = pick_best_m4a_or_cipher(&sample).expect("should pick itag 141 cipher candidate");
+        assert_eq!(picked.itag, Some(141));
+        assert_eq!(picked.bitrate_kbps, Some(259));
+        assert_eq!(picked.content_length, Some(5_390_000));
+        assert_eq!(picked.sp, "sig");
+        assert_eq!(picked.s, "abc141");
     }
 }

@@ -1,13 +1,33 @@
 <script lang="ts">
   interface Props {
-    provider: "ytm" | "spotify";
+    provider: "local" | "ytm" | "spotify";
     size?: number;
   }
 
   let { provider, size = 18 }: Props = $props();
 </script>
 
-{#if provider === "ytm"}
+{#if provider === "local"}
+  <svg
+    viewBox="0 0 24 24"
+    width={size}
+    height={size}
+    aria-hidden="true"
+    style="flex-shrink: 0; display: inline-block; vertical-align: middle;"
+  >
+    <circle cx="12" cy="12" r="11" fill="rgba(148, 163, 184, 0.25)" />
+    <path
+      d="M9 17.5V8.6l7-1.6v8.5"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.8"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+    <circle cx="7.5" cy="17.5" r="2" fill="currentColor" />
+    <circle cx="14.5" cy="15.5" r="2" fill="currentColor" />
+  </svg>
+{:else if provider === "ytm"}
   <svg
     viewBox="0 0 24 24"
     width={size}

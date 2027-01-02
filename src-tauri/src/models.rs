@@ -43,7 +43,7 @@ pub struct AccountsSummary {
 #[serde(rename_all = "camelCase")]
 pub struct PlaylistSummary {
     pub id: String,
-    pub provider: String, // "ytm" | "spotify"
+    pub provider: String, // "local" | "ytm" | "spotify"
     pub title: String,
     pub subtitle: Option<String>,
     pub cover_url: Option<String>,

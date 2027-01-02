@@ -5,6 +5,7 @@
   import type {
     ColorPalette,
     DownloadedTrackItem,
+    PlaylistProvider,
     PlaylistSummary,
     SyncedLibraryPayload,
     TrackInfo,
@@ -21,16 +22,22 @@
     sonidoLogo: string;
     palette: ColorPalette;
     accountsLibrary: SyncedLibraryPayload;
+    localPlaylists: PlaylistSummary[];
     downloadedTracks: DownloadedTrackItem[];
     downloadingIds: string[];
-    activeSourceTab?: "queue" | "ytm" | "spotify" | "downloaded";
+    activeSourceTab?: "queue" | "local" | "ytm" | "spotify" | "downloaded";
     selectedPlaylist: PlaylistSummary | null;
     playlistTracks: TrackInfo[];
     isLoadingPlaylist: boolean;
-    onSelectSourceTab: (tab: "queue" | "ytm" | "spotify" | "downloaded") => void;
+    onSelectSourceTab: (tab: "queue" | "local" | "ytm" | "spotify" | "downloaded") => void;
     onOpenPlaylist: (pl: PlaylistSummary) => void;
     onClosePlaylist: () => void;
     onRefreshPlaylist?: () => void;
+    onOpenCreatePlaylist: (defaultProvider?: PlaylistProvider) => void;
+    onOpenAddToPlaylist: (track: TrackInfo) => void;
+    onRenameLocalPlaylist: (playlistId: string, newTitle: string) => Promise<void>;
+    onDeleteLocalPlaylist: (playlistId: string) => Promise<void>;
+    onRemoveTrackFromPlaylist: (playlist: PlaylistSummary, track: TrackInfo) => Promise<void>;
     onPlayPlaylistTracks: (tracks: TrackInfo[], shuffle?: boolean) => void;
     onQueuePlaylistTracks: (tracks: TrackInfo[]) => void;
     onDownloadTrack: (track: TrackInfo) => Promise<void>;
@@ -39,6 +46,7 @@
     onClearDownloads: () => void;
     onPlayTrackItem: (track: TrackInfo) => void;
     onPlayIndex: (index: number) => void;
+    onReorderQueue: (fromIndex: number, toIndex: number) => void;
     onRemoveQueueIndex: (index: number) => void;
     onClearQueue: () => void;
     onToggleShuffle: () => void;
@@ -62,6 +70,7 @@
     isFetchingAutoQueue,
     sonidoLogo,
     accountsLibrary,
+    localPlaylists,
     downloadedTracks,
     downloadingIds,
     activeSourceTab = "queue",
@@ -72,6 +81,11 @@
     onOpenPlaylist,
     onClosePlaylist,
     onRefreshPlaylist,
+    onOpenCreatePlaylist,
+    onOpenAddToPlaylist,
+    onRenameLocalPlaylist,
+    onDeleteLocalPlaylist,
+    onRemoveTrackFromPlaylist,
     onPlayPlaylistTracks,
     onQueuePlaylistTracks,
     onDownloadTrack,
@@ -80,6 +94,7 @@
     onClearDownloads,
     onPlayTrackItem,
     onPlayIndex,
+    onReorderQueue,
     onRemoveQueueIndex,
     onClearQueue,
     onToggleShuffle,
@@ -97,6 +112,105 @@
   let spotifyUrlInput = $state("");
   let spotifyImportError = $state<string | null>(null);
   let isImportingSpotify = $state(false);
+
+  // Pointer-based drag-and-drop reordering (avoids WebView2 file-drop interception)
+  let queueListEl = $state<HTMLDivElement | null>(null);
+  let dragFromIndex = $state<number | null>(null);
+  let dragOverIndex = $state<number | null>(null);
+  let dragInsertAfter = $state(false);
+  let dragDeltaY = $state(0);
+  let dragStartY = 0;
+
+  function cleanupQueueDrag() {
+    window.removeEventListener("pointermove", handleQueuePointerMove);
+    window.removeEventListener("pointerup", handleQueuePointerUp);
+    window.removeEventListener("pointercancel", handleQueuePointerCancel);
+    dragFromIndex = null;
+    dragOverIndex = null;
+    dragInsertAfter = false;
+    dragDeltaY = 0;
+  }
+
+  function handleQueuePointerMove(e: PointerEvent) {
+    if (dragFromIndex === null || !queueListEl) return;
+    dragDeltaY = e.clientY - dragStartY;
+    const rows = Array.from(queueListEl.querySelectorAll<HTMLElement>(".queue-row"));
+    if (rows.length === 0) return;
+
+    let foundIdx = dragFromIndex;
+    let after = false;
+    for (let i = 0; i < rows.length; i++) {
+      const rect = rows[i].getBoundingClientRect();
+      const mid = rect.top + rect.height / 2;
+      if (e.clientY < mid) {
+        foundIdx = i;
+        after = false;
+        break;
+      }
+      foundIdx = i;
+      after = true;
+    }
+    dragOverIndex = foundIdx;
+    dragInsertAfter = after;
+
+    // Gentle auto-scroll when dragging near the top/bottom edge of the scroll container
+    const scroller = queueListEl.closest<HTMLElement>(".content-pane, main");
+    if (scroller) {
+      const sRect = scroller.getBoundingClientRect();
+      if (e.clientY < sRect.top + 56) {
+        scroller.scrollTop -= 10;
+      } else if (e.clientY > sRect.bottom - 56) {
+        scroller.scrollTop += 10;
+      }
+    }
+  }
+
+  function handleQueuePointerUp() {
+    if (dragFromIndex !== null && dragOverIndex !== null) {
+      const from = dragFromIndex;
+      const insertPos = dragInsertAfter ? dragOverIndex + 1 : dragOverIndex;
+      const to = insertPos > from ? insertPos - 1 : insertPos;
+      if (to !== from && to >= 0 && to < queue.length) {
+        onReorderQueue(from, to);
+      }
+    }
+    cleanupQueueDrag();
+  }
+
+  function handleQueuePointerCancel() {
+    cleanupQueueDrag();
+  }
+
+  function startQueueDrag(e: PointerEvent, index: number) {
+    if (sortMode !== "added" || e.button !== 0 || queue.length < 2) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragStartY = e.clientY;
+    dragFromIndex = index;
+    dragOverIndex = index;
+    dragInsertAfter = false;
+    dragDeltaY = 0;
+    window.addEventListener("pointermove", handleQueuePointerMove, { passive: true });
+    window.addEventListener("pointerup", handleQueuePointerUp);
+    window.addEventListener("pointercancel", handleQueuePointerCancel);
+  }
+
+  function handleDragHandleKeydown(e: KeyboardEvent, index: number) {
+    if (sortMode !== "added" || !e.altKey) return;
+    if (e.key === "ArrowUp" && index > 0) {
+      e.preventDefault();
+      onReorderQueue(index, index - 1);
+    } else if (e.key === "ArrowDown" && index < queue.length - 1) {
+      e.preventDefault();
+      onReorderQueue(index, index + 1);
+    }
+  }
+
+  $effect(() => {
+    return () => {
+      cleanupQueueDrag();
+    };
+  });
 
   async function submitSpotifyImport() {
     if (!spotifyUrlInput.trim()) return;
@@ -117,7 +231,37 @@
     accountsLibrary.playlists.filter((p) => p.provider === "spotify"),
   );
   const visiblePlaylists = $derived(
-    activeSourceTab === "spotify" ? spotifyPlaylists : ytmPlaylists,
+    activeSourceTab === "local"
+      ? localPlaylists
+      : activeSourceTab === "spotify"
+        ? spotifyPlaylists
+        : ytmPlaylists,
+  );
+
+  let renamingPlaylistId = $state<string | null>(null);
+  let renameDraft = $state("");
+
+  function beginRename(pl: PlaylistSummary) {
+    renamingPlaylistId = pl.id;
+    renameDraft = pl.title;
+  }
+
+  async function submitRename(pl: PlaylistSummary) {
+    const clean = renameDraft.trim();
+    if (!clean || clean === pl.title) {
+      renamingPlaylistId = null;
+      return;
+    }
+    await onRenameLocalPlaylist(pl.id, clean);
+    renamingPlaylistId = null;
+  }
+
+  const createDefaultProvider = $derived<PlaylistProvider>(
+    activeSourceTab === "ytm"
+      ? "ytm"
+      : activeSourceTab === "spotify"
+        ? "spotify"
+        : "local",
   );
 
   const sortedItems = $derived.by(() => {
@@ -219,7 +363,7 @@
     </div>
   </div>
 
-  <!-- Source Switcher: Active Queue / YouTube Music / Spotify / Downloaded -->
+  <!-- Source Switcher: Active Queue / Local / YouTube Music / Spotify / Downloaded -->
   <div class="library-tabs">
     <button
       type="button"
@@ -228,6 +372,15 @@
       onclick={() => onSelectSourceTab("queue")}
     >
       Active Queue ({queue.length})
+    </button>
+    <button
+      type="button"
+      class="lib-tab"
+      class:active={activeSourceTab === "local"}
+      onclick={() => onSelectSourceTab("local")}
+    >
+      <ProviderLogo provider="local" size={14} />
+      <span>My Playlists ({localPlaylists.length})</span>
     </button>
     <button
       type="button"
@@ -254,6 +407,14 @@
       onclick={() => onSelectSourceTab("downloaded")}
     >
       <span>Downloaded ({downloadedTracks.length})</span>
+    </button>
+    <button
+      type="button"
+      class="lib-tab lib-tab-create"
+      onclick={() => onOpenCreatePlaylist(createDefaultProvider)}
+      title="Create a Local, YouTube Music, or Spotify playlist"
+    >
+      + New Playlist
     </button>
   </div>
 
@@ -299,10 +460,48 @@
         </div>
       </div>
     {:else}
-      <div class="track-list">
-        {#each sortedItems as entry (entry.song.id + entry.originalIndex)}
+      <div class="track-list" class:is-reordering={dragFromIndex !== null} bind:this={queueListEl}>
+        {#each sortedItems as entry (entry.song.id + ":" + entry.originalIndex)}
           {@const active = currentTrack?.id === entry.song.id}
-          <div class="track-row track-row-split queue-row" class:active>
+          {@const isDragging = dragFromIndex === entry.originalIndex}
+          {@const showDropBefore =
+            dragFromIndex !== null &&
+            dragOverIndex === entry.originalIndex &&
+            !dragInsertAfter &&
+            dragFromIndex !== entry.originalIndex}
+          {@const showDropAfter =
+            dragFromIndex !== null &&
+            dragOverIndex === entry.originalIndex &&
+            dragInsertAfter &&
+            dragFromIndex !== entry.originalIndex}
+          <div
+            class="track-row track-row-split queue-row"
+            class:active
+            class:dragging={isDragging}
+            class:drop-before={showDropBefore}
+            class:drop-after={showDropAfter}
+            style={isDragging ? `transform: translate3d(0, ${dragDeltaY}px, 0) scale(1.012);` : undefined}
+          >
+            <button
+              type="button"
+              class="drag-handle"
+              disabled={sortMode !== "added" || queue.length < 2}
+              title={sortMode === "added"
+                ? "Drag to reorder (or Alt+↑/↓)"
+                : "Switch to 'Order added' to reorder"}
+              aria-label={`Reorder ${entry.song.title}`}
+              onpointerdown={(e) => startQueueDrag(e, entry.originalIndex)}
+              onkeydown={(e) => handleDragHandleKeydown(e, entry.originalIndex)}
+            >
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true">
+                <circle cx="5.5" cy="3.5" r="1.25" />
+                <circle cx="10.5" cy="3.5" r="1.25" />
+                <circle cx="5.5" cy="8" r="1.25" />
+                <circle cx="10.5" cy="8" r="1.25" />
+                <circle cx="5.5" cy="12.5" r="1.25" />
+                <circle cx="10.5" cy="12.5" r="1.25" />
+              </svg>
+            </button>
             <button
               type="button"
               class="track-row-main queue-row-main"
@@ -337,6 +536,15 @@
                   </svg>
                 {/if}
               </div>
+            </button>
+            <button
+              type="button"
+              class="row-action-btn"
+              title="Add to playlist"
+              aria-label={`Add ${entry.song.title} to playlist`}
+              onclick={() => onOpenAddToPlaylist(entry.song)}
+            >
+              +
             </button>
             <button
               type="button"
@@ -421,6 +629,15 @@
             <button
               type="button"
               class="row-action-btn"
+              title="Add to playlist"
+              aria-label={`Add ${item.track.title} to playlist`}
+              onclick={() => onOpenAddToPlaylist(item.track)}
+            >
+              +
+            </button>
+            <button
+              type="button"
+              class="row-action-btn"
               title="Remove from Downloads"
               aria-label="Remove from Downloads"
               onclick={() => onRemoveDownload(item.key)}
@@ -433,9 +650,11 @@
     {/if}
   {:else}
     {@const isConnected =
-      activeSourceTab === "spotify"
-        ? accountsLibrary.accounts.spotify.connected || spotifyPlaylists.length > 0
-        : accountsLibrary.accounts.youtubeMusic.connected}
+      activeSourceTab === "local"
+        ? true
+        : activeSourceTab === "spotify"
+          ? accountsLibrary.accounts.spotify.connected || spotifyPlaylists.length > 0
+          : accountsLibrary.accounts.youtubeMusic.connected}
     {#if activeSourceTab === "spotify" && !selectedPlaylist}
       <div class="spotify-import-bar">
         <ProviderLogo provider="spotify" size={18} />
@@ -480,11 +699,51 @@
       <div class="playlist-detail-bar">
         <button type="button" class="sort-pill" onclick={onClosePlaylist}>← All Playlists</button>
         <div class="playlist-detail-meta">
-          <strong>{selectedPlaylist.title}</strong>
-          <span>{playlistTracks.length} tracks</span>
+          {#if selectedPlaylist.provider === "local" && renamingPlaylistId === selectedPlaylist.id}
+            <form
+              class="rename-inline-form"
+              onsubmit={(e) => { e.preventDefault(); if (selectedPlaylist) void submitRename(selectedPlaylist); }}
+            >
+              <input
+                type="text"
+                class="rename-input"
+                bind:value={renameDraft}
+                maxlength="100"
+                aria-label="Rename playlist"
+              />
+              <button type="submit" class="sort-pill">Save</button>
+              <button type="button" class="sort-pill" onclick={() => (renamingPlaylistId = null)}>Cancel</button>
+            </form>
+          {:else}
+            <strong>{selectedPlaylist.title}</strong>
+            <span>
+              {playlistTracks.length} tracks ·
+              {selectedPlaylist.provider === "local"
+                ? "Local Playlist"
+                : selectedPlaylist.provider === "spotify"
+                  ? "Spotify Synced"
+                  : "YouTube Music Synced"}
+            </span>
+          {/if}
         </div>
         <div class="playlist-detail-actions">
-          {#if onRefreshPlaylist}
+          {#if selectedPlaylist.provider === "local"}
+            <button
+              type="button"
+              class="glass-outline-btn"
+              onclick={() => selectedPlaylist && beginRename(selectedPlaylist)}
+            >
+              Rename
+            </button>
+            <button
+              type="button"
+              class="glass-outline-btn danger-btn"
+              onclick={() => selectedPlaylist && void onDeleteLocalPlaylist(selectedPlaylist.id)}
+            >
+              Delete
+            </button>
+          {/if}
+          {#if onRefreshPlaylist && selectedPlaylist.provider !== "local"}
             <button
               type="button"
               class="glass-outline-btn"
@@ -568,21 +827,58 @@
               <button
                 type="button"
                 class="row-action-btn"
-                disabled={isDl || item.cached}
-                title={item.cached ? "Downloaded for offline" : isDl ? "Downloading..." : "Download for offline"}
-                aria-label={item.cached ? "Downloaded" : "Download song"}
-                onclick={() => onDownloadTrack(item)}
+                title="Add to playlist"
+                aria-label={`Add ${item.title} to playlist`}
+                onclick={() => onOpenAddToPlaylist(item)}
               >
-                {item.cached ? "✓" : isDl ? "…" : "↓"}
+                +
               </button>
+              {#if !item.isDemo && item.source !== "local"}
+                <button
+                  type="button"
+                  class="row-action-btn"
+                  disabled={isDl || item.cached}
+                  title={item.cached ? "Downloaded for offline" : isDl ? "Downloading..." : "Download for offline"}
+                  aria-label={item.cached ? "Downloaded" : "Download song"}
+                  onclick={() => onDownloadTrack(item)}
+                >
+                  {item.cached ? "✓" : isDl ? "…" : "↓"}
+                </button>
+              {/if}
+              {#if selectedPlaylist && !selectedPlaylist.isLikedSongs}
+                <button
+                  type="button"
+                  class="row-action-btn"
+                  title="Remove from playlist"
+                  aria-label={`Remove ${item.title} from playlist`}
+                  onclick={() => selectedPlaylist && void onRemoveTrackFromPlaylist(selectedPlaylist, item)}
+                >
+                  ✕
+                </button>
+              {/if}
             </div>
           {/each}
         </div>
       {/if}
     {:else if visiblePlaylists.length === 0}
       <div class="empty-glass">
-        <h3>No synced playlists yet</h3>
-        <p>Click Sync Library Now in Settings to pull your playlists.</p>
+        <h3>
+          {activeSourceTab === "local" ? "No custom playlists yet" : "No synced playlists yet"}
+        </h3>
+        <p>
+          {activeSourceTab === "local"
+            ? "Create a Local playlist to mix local files, YouTube Music, and Spotify songs together — or create directly on YouTube Music or Spotify."
+            : "Create a new playlist synced straight to your account, or click Sync Library Now in Settings."}
+        </p>
+        <div class="empty-actions">
+          <button
+            type="button"
+            class="glass-play-btn"
+            onclick={() => onOpenCreatePlaylist(createDefaultProvider)}
+          >
+            + Create Playlist
+          </button>
+        </div>
       </div>
     {:else}
       <div class="playlist-grid">
@@ -593,7 +889,14 @@
               <strong>{pl.title}</strong>
               <span class="sub-with-logo">
                 <ProviderLogo provider={pl.provider} size={13} />
-                <span>{pl.subtitle ?? (pl.provider === "spotify" ? "Spotify" : "YouTube Music")}</span>
+                <span>
+                  {pl.subtitle ??
+                    (pl.provider === "local"
+                      ? "Local Playlist"
+                      : pl.provider === "spotify"
+                        ? "Spotify"
+                        : "YouTube Music")}
+                </span>
               </span>
             </div>
             {#if pl.trackCount > 0}
@@ -1159,5 +1462,103 @@
 
   .queue-row-main {
     grid-template-columns: 44px 1fr auto 24px;
+  }
+
+  .queue-row {
+    position: relative;
+  }
+
+  .track-list.is-reordering {
+    user-select: none;
+  }
+
+  .queue-row.dragging {
+    position: relative;
+    z-index: 6;
+    opacity: 0.94;
+    background: var(--bg-glass-strong);
+    border-color: var(--accent);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.36);
+    transition: none;
+  }
+
+  .queue-row.drop-before::before,
+  .queue-row.drop-after::after {
+    content: "";
+    position: absolute;
+    left: 10px;
+    right: 10px;
+    height: 2.5px;
+    border-radius: 999px;
+    background: var(--accent);
+    box-shadow: 0 0 10px var(--accent);
+    pointer-events: none;
+  }
+
+  .queue-row.drop-before::before {
+    top: -5px;
+  }
+
+  .queue-row.drop-after::after {
+    bottom: -5px;
+  }
+
+  .drag-handle {
+    width: 24px;
+    height: 36px;
+    padding: 0;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--text-muted);
+    display: grid;
+    place-items: center;
+    cursor: grab;
+    flex-shrink: 0;
+    touch-action: none;
+    transition: color 0.14s ease, background 0.14s ease;
+  }
+
+  .drag-handle:hover:not(:disabled) {
+    color: var(--text-primary);
+    background: var(--accent-soft);
+  }
+
+  .drag-handle:active:not(:disabled) {
+    cursor: grabbing;
+  }
+
+  .drag-handle:disabled {
+    opacity: 0.25;
+    cursor: default;
+  }
+
+  .lib-tab-create {
+    margin-left: auto;
+    border-style: dashed;
+    border-color: var(--glass-border-strong);
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  .rename-inline-form {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .rename-input {
+    border: 1px solid var(--glass-border-strong);
+    background: var(--bg-glass-pill);
+    color: var(--text-primary);
+    border-radius: 10px;
+    padding: 5px 10px;
+    font-size: 0.85rem;
+    outline: none;
+  }
+
+  .danger-btn:hover {
+    border-color: rgba(248, 113, 113, 0.55);
+    color: #fca5a5;
   }
 </style>

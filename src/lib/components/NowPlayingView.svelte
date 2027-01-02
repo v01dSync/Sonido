@@ -2,8 +2,13 @@
   import { onMount } from "svelte";
   import { findActiveLineIndex, wordSweepProgress } from "../lyricsSync";
   import { buildDuotoneCssVars, deriveM3SongPalette } from "../m3Theme";
-  import type { ColorPalette, LyricsTrack, TrackInfo } from "../types";
+  import type { ColorPalette, LyricsConfig, LyricsTrack, TrackInfo } from "../types";
   import type { RepeatMode } from "../playbackOrder";
+
+  interface LyricsProviderOption {
+    id: string;
+    label: string;
+  }
 
   interface Props {
     currentTrack: TrackInfo | null;
@@ -26,6 +31,11 @@
     lyrics: LyricsTrack | null;
     activeLyricText: string;
     offsetMs?: number;
+    lyricsConfig?: LyricsConfig;
+    lyricsProviders?: readonly LyricsProviderOption[];
+    romanizeEnabled?: boolean;
+    hasRomanized?: boolean;
+    isRefreshingLyrics?: boolean;
     lowEndMode: boolean;
     uiStyle?: "glass" | "solid";
     paused?: boolean;
@@ -44,6 +54,10 @@
     volume: number;
     onVolumeChange: (val: number) => void;
     onOffsetDelta?: (deltaMs: number) => void;
+    onResetOffset?: () => void;
+    onToggleRomanize?: () => void;
+    onSelectLyricsProvider?: (providerId: string) => void;
+    onRefreshLyrics?: () => void;
     onOpenLyrics: () => void;
     onOpenCinemaStage: () => void;
     onToggleFullscreen?: () => void;
@@ -70,6 +84,11 @@
     spectrum,
     lyrics,
     offsetMs = 0,
+    lyricsConfig,
+    lyricsProviders = [],
+    romanizeEnabled = false,
+    hasRomanized = false,
+    isRefreshingLyrics = false,
     lowEndMode,
     uiStyle = "glass",
     paused = false,
@@ -88,6 +107,10 @@
     volume,
     onVolumeChange,
     onOffsetDelta,
+    onResetOffset,
+    onToggleRomanize,
+    onSelectLyricsProvider,
+    onRefreshLyrics,
     onOpenLyrics,
     onOpenCinemaStage,
     onToggleFullscreen,
@@ -190,6 +213,8 @@
   let snapRaf2 = 0;
 
   let controlsVisible = $state(true);
+  let settingsOpen = $state(false);
+  let providerMenuOpen = $state(false);
   let hideTimer = 0;
   let prevNonZeroVolume = 0.8;
   let isSeekingBar = $state(false);
@@ -203,20 +228,33 @@
     controlsVisible = true;
     if (hideTimer) window.clearTimeout(hideTimer);
     hideTimer = window.setTimeout(() => {
-      if (isPlaying && !isSeekingBar) {
+      if (isPlaying && !isSeekingBar && !settingsOpen) {
         controlsVisible = false;
       }
     }, 2600);
   }
 
   $effect(() => {
-    if (!isPlaying) {
+    if (!isPlaying || settingsOpen) {
       controlsVisible = true;
       if (hideTimer) window.clearTimeout(hideTimer);
     } else {
       revealControls();
     }
   });
+
+  function toggleSettingsDrawer() {
+    settingsOpen = !settingsOpen;
+    if (!settingsOpen) {
+      providerMenuOpen = false;
+    }
+    if (settingsOpen) {
+      controlsVisible = true;
+      if (hideTimer) window.clearTimeout(hideTimer);
+    } else {
+      revealControls();
+    }
+  }
 
   function toggleMute() {
     if (volume <= 0.01) {
@@ -526,7 +564,16 @@
 <svelte:window
   onmousemove={revealControls}
   onmousedown={revealControls}
-  onkeydown={revealControls}
+  onkeydown={(e) => {
+    if (e.code === "Escape" && settingsOpen) {
+      e.preventDefault();
+      e.stopPropagation();
+      settingsOpen = false;
+      revealControls();
+      return;
+    }
+    revealControls();
+  }}
 />
 
 <section
@@ -589,6 +636,20 @@
       </div>
 
       <div class="stage-top-actions">
+        <button
+          type="button"
+          class="dh-icon-btn"
+          class:drawer-active={settingsOpen}
+          onclick={toggleSettingsDrawer}
+          title="Lyrics & Stage Settings"
+          aria-label="Lyrics & Stage Settings"
+          aria-expanded={settingsOpen}
+        >
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
         {#if onToggleFullscreen}
           <button
             type="button"
@@ -909,6 +970,20 @@
     </div>
 
     <div class="stage-top-actions">
+      <button
+        type="button"
+        class="chrome-icon-btn"
+        class:drawer-active={settingsOpen}
+        onclick={toggleSettingsDrawer}
+        title="Lyrics & Stage Settings"
+        aria-label="Lyrics & Stage Settings"
+        aria-expanded={settingsOpen}
+      >
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9">
+          <circle cx="12" cy="12" r="3" />
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+      </button>
       {#if onToggleFullscreen}
         <button
           type="button"
@@ -1185,6 +1260,174 @@
     {/if}
     <button type="button" class="chrome-text-btn" onclick={onOpenLyrics}>Full Lyrics</button>
   </div>
+  {/if}
+
+  {#if settingsOpen}
+    <div
+      class="np-pop-scrim"
+      role="presentation"
+      onclick={(e) => {
+        if (e.target === e.currentTarget) toggleSettingsDrawer();
+      }}
+    >
+      <div class="np-popover" role="dialog" aria-modal="true" aria-label="Now Playing Settings">
+        <div class="np-drawer-head">
+          <div>
+            <h3>Lyrics &amp; Stage</h3>
+            <p>Live lyrics and stage options</p>
+          </div>
+          <button
+            type="button"
+            class="np-drawer-close"
+            aria-label="Close settings"
+            onclick={toggleSettingsDrawer}
+          >
+            ✕
+          </button>
+        </div>
+
+        <div class="np-drawer-section">
+          <span class="np-sec-title">Lyrics</span>
+
+          {#if lyricsProviders.length > 0 && onSelectLyricsProvider}
+            {@const currentProviderId = lyricsConfig?.provider || "auto"}
+            {@const currentProviderLabel =
+              lyricsProviders.find((p) => p.id === currentProviderId)?.label ?? "Auto (Best Sync)"}
+            <div class="np-field">
+              <div class="np-select-row">
+                <button
+                  type="button"
+                  class="np-provider-trigger"
+                  class:open={providerMenuOpen}
+                  aria-expanded={providerMenuOpen}
+                  onclick={() => (providerMenuOpen = !providerMenuOpen)}
+                >
+                  <div class="np-provider-trigger-text">
+                    <span class="np-trigger-label">Provider</span>
+                    <strong>{currentProviderLabel}</strong>
+                  </div>
+                  <svg
+                    class="np-chevron"
+                    class:rotated={providerMenuOpen}
+                    viewBox="0 0 24 24"
+                    width="15"
+                    height="15"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2.2"
+                  >
+                    <path d="m6 9 6 6 6-6" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
+                </button>
+                {#if onRefreshLyrics}
+                  <button
+                    type="button"
+                    class="np-mini-btn np-refresh-btn"
+                    disabled={isRefreshingLyrics}
+                    title="Refetch lyrics"
+                    onclick={onRefreshLyrics}
+                  >
+                    {isRefreshingLyrics ? "…" : "↻"}
+                  </button>
+                {/if}
+              </div>
+
+              {#if lyrics?.source}
+                <span class="np-source-badge">{lyrics.source}</span>
+              {/if}
+
+              {#if providerMenuOpen}
+                <div class="np-provider-drawer" role="listbox" aria-label="Lyrics providers">
+                  {#each lyricsProviders as p (p.id)}
+                    {@const active = p.id === currentProviderId}
+                    <button
+                      type="button"
+                      role="option"
+                      aria-selected={active}
+                      class="np-provider-opt"
+                      class:active
+                      onclick={() => {
+                        onSelectLyricsProvider(p.id);
+                        providerMenuOpen = false;
+                      }}
+                    >
+                      <span>{p.label}</span>
+                      {#if active}
+                        <span class="np-check">✓</span>
+                      {/if}
+                    </button>
+                  {/each}
+                </div>
+              {/if}
+            </div>
+          {/if}
+
+          {#if onToggleRomanize}
+            <div class="np-row">
+              <div>
+                <span>Romanize Lyrics</span>
+                <small>{hasRomanized ? "Show Latin transliteration" : "Active for non-Latin scripts"}</small>
+              </div>
+              <button
+                type="button"
+                class="np-switch"
+                class:on={romanizeEnabled}
+                aria-label="Toggle romanized lyrics"
+                aria-pressed={romanizeEnabled}
+                onclick={onToggleRomanize}
+              ></button>
+            </div>
+          {/if}
+
+          {#if onOffsetDelta}
+            <div class="np-field">
+              <div class="np-row">
+                <div>
+                  <span>Timing Offset</span>
+                  <small>Resets automatically on next song</small>
+                </div>
+                <strong>{offsetMs >= 0 ? `+${(offsetMs / 1000).toFixed(2)}s` : `${(offsetMs / 1000).toFixed(2)}s`}</strong>
+              </div>
+              <div class="np-offset-row">
+                <button type="button" class="np-mini-btn" onclick={() => onOffsetDelta(-250)}>-0.25s</button>
+                {#if onResetOffset}
+                  <button type="button" class="np-mini-btn" onclick={onResetOffset}>Reset</button>
+                {/if}
+                <button type="button" class="np-mini-btn" onclick={() => onOffsetDelta(250)}>+0.25s</button>
+              </div>
+            </div>
+          {/if}
+        </div>
+
+        <div class="np-drawer-section">
+          <span class="np-sec-title">Stage Views</span>
+          <div class="np-quick-grid">
+            <button
+              type="button"
+              class="np-mini-btn"
+              onclick={() => {
+                settingsOpen = false;
+                providerMenuOpen = false;
+                onOpenLyrics();
+              }}
+            >
+              Full Lyrics
+            </button>
+            <button
+              type="button"
+              class="np-mini-btn"
+              onclick={() => {
+                settingsOpen = false;
+                providerMenuOpen = false;
+                onOpenCinemaStage();
+              }}
+            >
+              Cinema Stage
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
   {/if}
 </section>
 
@@ -2473,5 +2716,434 @@
     .stage-controls {
       margin-left: 0;
     }
+  }
+
+  /* Now Playing Settings Side Drawer */
+  .drawer-active {
+    background: var(--lg-accent, var(--dh-accent, rgba(255, 255, 255, 0.24))) !important;
+    color: #0b0b10 !important;
+    border-color: transparent !important;
+  }
+
+  .np-pop-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    background: transparent;
+  }
+
+  .np-popover {
+    position: fixed;
+    top: 66px;
+    right: 22px;
+    width: min(326px, calc(100vw - 32px));
+    max-height: calc(100vh - 96px);
+    padding: 16px;
+    border-radius: 22px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    overflow-y: auto;
+    /* True frosted Liquid Glass styling (default glass theme) */
+    background: linear-gradient(
+      155deg,
+      rgba(255, 255, 255, 0.16) 0%,
+      rgba(255, 255, 255, 0.06) 46%,
+      color-mix(in srgb, var(--lg-accent, #7c9cff) 14%, rgba(18, 20, 30, 0.34)) 100%
+    );
+    backdrop-filter: blur(34px) saturate(185%);
+    -webkit-backdrop-filter: blur(34px) saturate(185%);
+    border: 1px solid rgba(255, 255, 255, 0.24);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.34),
+      inset 0 -1px 0 rgba(255, 255, 255, 0.08),
+      0 24px 60px rgba(0, 0, 0, 0.44);
+    color: #f5f5f7;
+    animation: npPopIn 0.16s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  /* Material 3 Duotone Horizon — adopts exact dynamic song color theme */
+  .stage-root.duotone .np-popover {
+    background: var(--dh-d-surface, #1d1e24);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    border: 1px solid color-mix(in srgb, var(--dh-d-accent, #b5c4ff) 24%, transparent);
+    box-shadow: 0 22px 52px rgba(0, 0, 0, 0.46);
+    color: var(--dh-d-ink, #f4f4f6);
+  }
+
+  .stage-root.duotone .np-drawer-head p,
+  .stage-root.duotone .np-sec-title,
+  .stage-root.duotone .np-trigger-label,
+  .stage-root.duotone .np-row small {
+    color: var(--dh-d-muted, rgba(244, 244, 246, 0.65));
+  }
+
+  .stage-root.duotone .np-drawer-section {
+    border-top-color: color-mix(in srgb, var(--dh-d-ink, #fff) 10%, transparent);
+  }
+
+  .stage-root.duotone .np-drawer-close,
+  .stage-root.duotone .np-provider-trigger,
+  .stage-root.duotone .np-mini-btn,
+  .stage-root.duotone .np-source-badge {
+    background: var(--dh-d-surface-hi, rgba(255, 255, 255, 0.1));
+    border-color: color-mix(in srgb, var(--dh-d-accent, #b5c4ff) 18%, transparent);
+    color: var(--dh-d-ink, #f4f4f6);
+  }
+
+  .stage-root.duotone .np-provider-drawer {
+    background: color-mix(in srgb, var(--dh-d-bg, #111) 70%, var(--dh-d-surface-hi, #262830));
+    border-color: color-mix(in srgb, var(--dh-d-accent, #b5c4ff) 20%, transparent);
+  }
+
+  .stage-root.duotone .np-provider-opt {
+    color: var(--dh-d-ink, #f4f4f6);
+  }
+
+  .stage-root.duotone .np-provider-opt:hover {
+    background: var(--dh-d-surface-hi, rgba(255, 255, 255, 0.1));
+  }
+
+  .stage-root.duotone .np-provider-opt.active,
+  .stage-root.duotone .drawer-active {
+    background: var(--dh-d-accent, #b5c4ff) !important;
+    color: var(--dh-d-accent-ink, #111318) !important;
+  }
+
+  .stage-root.duotone .np-switch.on {
+    background: var(--dh-d-accent, #b5c4ff);
+  }
+
+  .stage-root.duotone .np-switch.on::after {
+    background: var(--dh-d-accent-ink, #111318);
+  }
+
+  :global(:root[data-theme="light"]) .stage-root.duotone .np-popover {
+    background: var(--dh-l-surface, #f2f3f7);
+    border-color: color-mix(in srgb, var(--dh-l-accent, #4a63b5) 24%, transparent);
+    color: var(--dh-l-ink, #16181f);
+  }
+
+  :global(:root[data-theme="light"]) .stage-root.duotone .np-drawer-head p,
+  :global(:root[data-theme="light"]) .stage-root.duotone .np-sec-title,
+  :global(:root[data-theme="light"]) .stage-root.duotone .np-trigger-label,
+  :global(:root[data-theme="light"]) .stage-root.duotone .np-row small {
+    color: var(--dh-l-muted, rgba(22, 24, 31, 0.65));
+  }
+
+  :global(:root[data-theme="light"]) .stage-root.duotone .np-drawer-section {
+    border-top-color: color-mix(in srgb, var(--dh-l-ink, #111) 12%, transparent);
+  }
+
+  :global(:root[data-theme="light"]) .stage-root.duotone .np-drawer-close,
+  :global(:root[data-theme="light"]) .stage-root.duotone .np-provider-trigger,
+  :global(:root[data-theme="light"]) .stage-root.duotone .np-mini-btn,
+  :global(:root[data-theme="light"]) .stage-root.duotone .np-source-badge {
+    background: var(--dh-l-surface-hi, rgba(0, 0, 0, 0.06));
+    border-color: color-mix(in srgb, var(--dh-l-accent, #4a63b5) 20%, transparent);
+    color: var(--dh-l-ink, #16181f);
+  }
+
+  :global(:root[data-theme="light"]) .stage-root.duotone .np-provider-drawer {
+    background: var(--dh-l-bg, #ffffff);
+    border-color: color-mix(in srgb, var(--dh-l-accent, #4a63b5) 20%, transparent);
+  }
+
+  :global(:root[data-theme="light"]) .stage-root.duotone .np-provider-opt {
+    color: var(--dh-l-ink, #16181f);
+  }
+
+  :global(:root[data-theme="light"]) .stage-root.duotone .np-provider-opt.active,
+  :global(:root[data-theme="light"]) .stage-root.duotone .drawer-active {
+    background: var(--dh-l-accent, #4a63b5) !important;
+    color: var(--dh-l-accent-ink, #ffffff) !important;
+  }
+
+  :global(:root[data-theme="light"]) .stage-root.duotone .np-switch.on {
+    background: var(--dh-l-accent, #4a63b5);
+  }
+
+  :global(:root[data-theme="light"]) .stage-root.duotone .np-switch.on::after {
+    background: var(--dh-l-accent-ink, #ffffff);
+  }
+
+  :global(:root[data-win10="true"]) .np-popover,
+  :global(.low-end) .np-popover {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    background: rgba(16, 17, 24, 0.96);
+  }
+
+  @keyframes npPopIn {
+    from {
+      transform: translate3d(0, -8px, 0) scale(0.97);
+      opacity: 0;
+    }
+    to {
+      transform: translate3d(0, 0, 0) scale(1);
+      opacity: 1;
+    }
+  }
+
+  .np-drawer-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .np-drawer-head h3 {
+    margin: 0;
+    font-size: 1.05rem;
+    font-weight: 700;
+  }
+
+  .np-drawer-head p {
+    margin: 2px 0 0;
+    font-size: 0.74rem;
+    color: rgba(245, 245, 247, 0.62);
+  }
+
+  .np-drawer-close {
+    width: 30px;
+    height: 30px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    background: rgba(255, 255, 255, 0.08);
+    color: #f5f5f7;
+    cursor: pointer;
+  }
+
+  .np-drawer-section {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding-top: 14px;
+    border-top: 1px solid rgba(255, 255, 255, 0.1);
+  }
+
+  .np-sec-title {
+    font-size: 0.68rem;
+    font-weight: 700;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    color: rgba(245, 245, 247, 0.52);
+  }
+
+  .np-field {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .np-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 0.82rem;
+  }
+
+  .np-row small {
+    display: block;
+    font-size: 0.7rem;
+    color: rgba(245, 245, 247, 0.55);
+    margin-top: 1px;
+  }
+
+  .np-select-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .np-provider-trigger {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 12px;
+    border-radius: 12px;
+    border: 1px solid rgba(255, 255, 255, 0.15);
+    background: rgba(255, 255, 255, 0.08);
+    color: #f5f5f7;
+    text-align: left;
+    cursor: pointer;
+    transition: background 0.14s ease, border-color 0.14s ease;
+  }
+
+  .np-provider-trigger:hover,
+  .np-provider-trigger.open {
+    background: rgba(255, 255, 255, 0.13);
+    border-color: rgba(255, 255, 255, 0.26);
+  }
+
+  .np-provider-trigger-text {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    gap: 1px;
+  }
+
+  .np-trigger-label {
+    font-size: 0.66rem;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: rgba(245, 245, 247, 0.56);
+  }
+
+  .np-provider-trigger-text strong {
+    font-size: 0.82rem;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .np-chevron {
+    flex-shrink: 0;
+    opacity: 0.72;
+    transition: transform 0.18s ease;
+  }
+
+  .np-chevron.rotated {
+    transform: rotate(180deg);
+  }
+
+  .np-refresh-btn {
+    height: 44px;
+    width: 38px;
+    padding: 0;
+    display: grid;
+    place-items: center;
+    border-radius: 12px;
+  }
+
+  .np-provider-drawer {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-height: 210px;
+    overflow-y: auto;
+    padding: 6px;
+    border-radius: 13px;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    animation: npPopIn 0.14s ease;
+  }
+
+  .np-provider-opt {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 10px;
+    border-radius: 9px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: rgba(245, 245, 247, 0.86);
+    font-size: 0.8rem;
+    text-align: left;
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+
+  .np-provider-opt:hover {
+    background: rgba(255, 255, 255, 0.1);
+    color: #fff;
+  }
+
+  .np-provider-opt.active {
+    background: var(--lg-accent, var(--dh-accent, rgba(124, 156, 255, 0.85)));
+    color: #0b0b10;
+    font-weight: 700;
+  }
+
+  .np-check {
+    font-size: 0.78rem;
+    font-weight: 800;
+  }
+
+  .np-mini-btn {
+    height: 32px;
+    padding: 0 11px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    background: rgba(255, 255, 255, 0.08);
+    color: #f5f5f7;
+    font-size: 0.75rem;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .np-mini-btn:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.16);
+  }
+
+  .np-mini-btn:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+
+  .np-source-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 0.72rem;
+    color: rgba(245, 245, 247, 0.72);
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.07);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    align-self: flex-start;
+  }
+
+  .np-switch {
+    position: relative;
+    width: 40px;
+    height: 22px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    background: rgba(255, 255, 255, 0.12);
+    padding: 0;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background 0.16s ease;
+  }
+
+  .np-switch.on {
+    background: var(--lg-accent, var(--dh-accent, #7c9cff));
+    border-color: transparent;
+  }
+
+  .np-switch::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 16px;
+    height: 16px;
+    border-radius: 999px;
+    background: #fff;
+    transition: transform 0.16s ease;
+  }
+
+  .np-switch.on::after {
+    transform: translateX(18px);
+  }
+
+  .np-offset-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .np-quick-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
   }
 </style>

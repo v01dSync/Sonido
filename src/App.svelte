@@ -9,13 +9,16 @@
   import SettingsView from "./lib/components/SettingsView.svelte";
   import HomeView from "./lib/components/HomeView.svelte";
   import NowPlayingView from "./lib/components/NowPlayingView.svelte";
+  import MiniPlayer from "./lib/components/MiniPlayer.svelte";
   import ProviderLogo from "./lib/components/ProviderLogo.svelte";
+  import PlaylistModal from "./lib/components/PlaylistModal.svelte";
   import QueueView from "./lib/components/QueueView.svelte";
   import CinemaStage, { type CinemaTheme } from "./lib/components/CinemaStage.svelte";
   import { buildM3ShellCssVars, deriveM3SongPalette } from "./lib/m3Theme";
   import { detectWindowsPlatform } from "./lib/winCompat";
   import { cancelSmoothScroll, initSmoothScroll } from "./lib/smoothScroll";
   import {
+    addTrackToPlaylist,
     clearAudioCache,
     clearCustomBackground,
     clearMuzoKey,
@@ -23,6 +26,8 @@
     connectSpotifyAccount,
     connectSpotifyCookie,
     connectYtmCookies,
+    createPlaylist,
+    deleteLocalPlaylist,
     disconnectSpotifyAccount,
     disconnectYtmAccount,
     downloadTrack,
@@ -38,6 +43,7 @@
     getDownloadedTracks,
     getEqState,
     getGlowConfig,
+    getLocalPlaylists,
     getLyricsConfig,
     getMonitors,
     getMuzoStatus,
@@ -45,6 +51,8 @@
     getPlaybackState,
     getPlaylistTracks,
     getResolverStatus,
+    getTrayConfig,
+    hideToTray,
     importAutoeqText,
     importSpotifyLink,
     openSpotifyLoginWindow,
@@ -61,6 +69,8 @@
     refreshMuzoUsage,
     refreshTasteRecommendations,
     removeDownloadedTrack,
+    removeTrackFromPlaylist,
+    renameLocalPlaylist,
     scanFiles,
     searchSongs,
     seekTo,
@@ -71,10 +81,12 @@
     setEqConfig,
     setGlowConfig,
     setLyricsConfig,
+    setMiniPlayer,
     setMuzoConfig,
     setPlaybackConfig,
     setPlaying,
     setSpotifyClientId,
+    setTrayConfig,
     setUiVisibility,
     setVolume,
     stopPlayback,
@@ -119,12 +131,14 @@
     MonitorInfo,
     MuzoStatus,
     PlaybackConfig,
+    PlaylistProvider,
     PlaylistSummary,
     ResolverStatus,
     SearchSourceMode,
     SyncedLibraryPayload,
     TrackInfo,
     TrackTransitionEvent,
+    TrayConfig,
     AppUpdateState,
     ArtistArtEvent,
   } from "./lib/types";
@@ -185,11 +199,17 @@
   const LYRICS_PROVIDERS = [
     { id: "auto", label: "Auto (Best Sync)" },
     { id: "betterlyrics", label: "Apple TTML" },
+    { id: "paxsenix", label: "PaxSenix (Apple)" },
+    { id: "lrcred", label: "LRC Red (TTML)" },
+    { id: "kugou", label: "KuGou (Syllable)" },
+    { id: "simpmusic", label: "SimpMusic" },
+    { id: "qq", label: "QQ Music" },
     { id: "lastwave", label: "LastWave" },
     { id: "lyricsplus", label: "LyricsPlus" },
     { id: "netease", label: "NetEase" },
     { id: "lrclib", label: "LRCLIB" },
     { id: "ytm", label: "YouTube" },
+    { id: "musixmatch", label: "Musixmatch" },
   ] as const;
 
   let resolverStatus = $state<ResolverStatus | null>(null);
@@ -222,6 +242,8 @@
     loudnessTargetDb: -14,
     preferredAudioQuality: "highest",
   });
+  let trayConfig = $state<TrayConfig>({ minimizeToTray: false });
+  let miniPlayerOpen = $state(false);
   let stagedNextTrackId: string | null = null;
   let stagingNextInFlight = false;
   let appUpdate = $state<AppUpdateState>({
@@ -290,7 +312,14 @@
   let isSyncingAccounts = $state(false);
   let isRefreshingTaste = $state(false);
   let isConnectingSpotify = $state(false);
-  let librarySourceTab = $state<"queue" | "ytm" | "spotify" | "downloaded">("queue");
+  let librarySourceTab = $state<"queue" | "local" | "ytm" | "spotify" | "downloaded">("queue");
+  let localPlaylists = $state<PlaylistSummary[]>([]);
+  let playlistModalOpen = $state(false);
+  let playlistModalMode = $state<"create" | "add">("create");
+  let playlistModalTrack = $state<TrackInfo | null>(null);
+  let playlistModalDefaultProvider = $state<PlaylistProvider>("local");
+  let playlistToast = $state<string | null>(null);
+  let playlistToastTimer = 0;
   let downloadedTracks = $state<DownloadedTrackItem[]>([]);
   let downloadingIds = $state<string[]>([]);
   let openTrackMenuKey = $state<string | null>(null);
@@ -811,6 +840,17 @@
     }
   }
 
+  let lastOffsetTrackId: string | null = null;
+
+  function resetLyricsOffsetForTrack(trackId: string | null) {
+    if (!trackId || trackId === lastOffsetTrackId) return;
+    const hadPrevious = lastOffsetTrackId !== null;
+    lastOffsetTrackId = trackId;
+    if (hadPrevious && lyricsConfig.offsetMs !== 0) {
+      void updateLyricsConfig({ offsetMs: 0 });
+    }
+  }
+
   async function playQueueIndex(idx: number) {
     if (idx < 0 || idx >= queue.length) return;
     const seq = ++playSeq;
@@ -824,6 +864,7 @@
     listenLastTickPerf = performance.now();
     currentIndex = idx;
     currentTrack = track;
+    resetLyricsOffsetForTrack(track.id);
     if (lyrics?.trackId !== track.id) {
       lyrics = null;
       lastScrolledLine = -1;
@@ -912,6 +953,38 @@
       const nextIdx = Math.min(index, nextQueue.length - 1);
       currentIndex = -1;
       await playQueueIndex(nextIdx);
+    }
+  }
+
+  function handleReorderQueue(fromIndex: number, toIndex: number) {
+    if (
+      fromIndex === toIndex ||
+      fromIndex < 0 ||
+      toIndex < 0 ||
+      fromIndex >= queue.length ||
+      toIndex >= queue.length
+    ) {
+      return;
+    }
+    const nextList = [...queue];
+    const [moved] = nextList.splice(fromIndex, 1);
+    nextList.splice(toIndex, 0, moved);
+    queue = nextList;
+
+    if (currentIndex === fromIndex) {
+      currentIndex = toIndex;
+    } else if (fromIndex < currentIndex && toIndex >= currentIndex) {
+      currentIndex = Math.max(0, currentIndex - 1);
+    } else if (fromIndex > currentIndex && toIndex <= currentIndex) {
+      currentIndex = Math.min(nextList.length - 1, currentIndex + 1);
+    }
+
+    resetStagedNext(true);
+    if (currentIndex >= 0) {
+      prefetchUpcomingIfNeeded(currentIndex);
+      if (isPlaying) {
+        void stageUpcomingIfNeeded(currentIndex, false);
+      }
     }
   }
 
@@ -1099,6 +1172,125 @@
     }
   }
 
+  function showPlaylistToast(message: string) {
+    playlistToast = message;
+    if (playlistToastTimer) window.clearTimeout(playlistToastTimer);
+    playlistToastTimer = window.setTimeout(() => {
+      playlistToast = null;
+    }, 3200);
+  }
+
+  function openCreatePlaylistModal(defaultProvider: PlaylistProvider = "local", track: TrackInfo | null = null) {
+    playlistModalDefaultProvider = defaultProvider;
+    playlistModalTrack = track;
+    playlistModalMode = "create";
+    playlistModalOpen = true;
+  }
+
+  function openAddToPlaylistModal(track: TrackInfo) {
+    playlistModalDefaultProvider = "local";
+    playlistModalTrack = track;
+    playlistModalMode = "add";
+    playlistModalOpen = true;
+  }
+
+  async function handleCreatePlaylist(params: {
+    provider: PlaylistProvider;
+    title: string;
+    description: string;
+    isPublic: boolean;
+    initialTrack: TrackInfo | null;
+  }) {
+    const res = await createPlaylist({
+      provider: params.provider,
+      title: params.title,
+      description: params.description,
+      isPublic: params.isPublic,
+    });
+    accountsLibrary = res.syncedLibrary;
+    localPlaylists = res.localPlaylists;
+
+    if (params.initialTrack) {
+      const addRes = await addTrackToPlaylist(res.playlist.provider, res.playlist.id, params.initialTrack);
+      accountsLibrary = addRes.syncedLibrary;
+      localPlaylists = addRes.localPlaylists;
+    }
+
+    const label =
+      params.provider === "ytm"
+        ? "YouTube Music"
+        : params.provider === "spotify"
+          ? "Spotify"
+          : "Local";
+    showPlaylistToast(
+      params.initialTrack
+        ? `Created "${res.playlist.title}" (${label}) & added song ✓`
+        : `Created "${res.playlist.title}" on ${label} ✓`,
+    );
+    if (activeTab === "queue") {
+      librarySourceTab = res.playlist.provider;
+    }
+  }
+
+  async function handleAddTrackToPlaylist(pl: PlaylistSummary, track: TrackInfo) {
+    const res = await addTrackToPlaylist(pl.provider, pl.id, track);
+    accountsLibrary = res.syncedLibrary;
+    localPlaylists = res.localPlaylists;
+    if (selectedPlaylist?.provider === pl.provider && selectedPlaylist?.id === pl.id) {
+      selectedPlaylist = { ...selectedPlaylist, trackCount: res.trackCount };
+      if (res.added && !playlistTracks.some((t) => t.id === track.id)) {
+        playlistTracks = [...playlistTracks, track];
+      }
+    }
+    const label =
+      pl.provider === "ytm" ? "YouTube Music" : pl.provider === "spotify" ? "Spotify" : "Local";
+    showPlaylistToast(
+      res.added
+        ? `Added "${track.title}" to "${pl.title}" (${label}) ✓`
+        : `"${track.title}" is already in "${pl.title}"`,
+    );
+  }
+
+  async function handleRenameLocalPlaylist(playlistId: string, newTitle: string) {
+    try {
+      localPlaylists = await renameLocalPlaylist(playlistId, newTitle);
+      if (selectedPlaylist?.provider === "local" && selectedPlaylist.id === playlistId) {
+        selectedPlaylist = { ...selectedPlaylist, title: newTitle };
+      }
+      showPlaylistToast(`Renamed playlist to "${newTitle}"`);
+    } catch (e) {
+      errorMsg = String(e);
+    }
+  }
+
+  async function handleDeleteLocalPlaylist(playlistId: string) {
+    try {
+      localPlaylists = await deleteLocalPlaylist(playlistId);
+      if (selectedPlaylist?.provider === "local" && selectedPlaylist.id === playlistId) {
+        selectedPlaylist = null;
+        playlistTracks = [];
+      }
+      showPlaylistToast("Deleted local playlist");
+    } catch (e) {
+      errorMsg = String(e);
+    }
+  }
+
+  async function handleRemoveTrackFromPlaylist(pl: PlaylistSummary, track: TrackInfo) {
+    try {
+      const res = await removeTrackFromPlaylist(pl.provider, pl.id, track);
+      accountsLibrary = res.syncedLibrary;
+      localPlaylists = res.localPlaylists;
+      if (selectedPlaylist?.provider === pl.provider && selectedPlaylist?.id === pl.id) {
+        playlistTracks = playlistTracks.filter((t) => t.id !== track.id);
+        selectedPlaylist = { ...selectedPlaylist, trackCount: res.trackCount };
+      }
+      showPlaylistToast(`Removed "${track.title}" from "${pl.title}"`);
+    } catch (e) {
+      errorMsg = String(e);
+    }
+  }
+
   async function handleOpenSyncedPlaylist(pl: PlaylistSummary) {
     librarySourceTab = pl.provider;
     activeTab = "queue";
@@ -1110,14 +1302,20 @@
       const loaded = await getPlaylistTracks(pl.provider, pl.id);
       playlistTracks = loaded;
       selectedPlaylist = { ...pl, trackCount: loaded.length };
-      accountsLibrary = {
-        ...accountsLibrary,
-        playlists: accountsLibrary.playlists.map((item) =>
-          item.provider === pl.provider && item.id === pl.id
-            ? { ...item, trackCount: loaded.length }
-            : item,
-        ),
-      };
+      if (pl.provider === "local") {
+        localPlaylists = localPlaylists.map((item) =>
+          item.id === pl.id ? { ...item, trackCount: loaded.length } : item,
+        );
+      } else {
+        accountsLibrary = {
+          ...accountsLibrary,
+          playlists: accountsLibrary.playlists.map((item) =>
+            item.provider === pl.provider && item.id === pl.id
+              ? { ...item, trackCount: loaded.length }
+              : item,
+          ),
+        };
+      }
     } catch (e) {
       errorMsg = String(e);
     } finally {
@@ -1254,6 +1452,7 @@
     if (snap.currentTrack) {
       const fresh = snap.currentTrack;
       currentTrack = fresh;
+      resetLyricsOffsetForTrack(fresh.id);
       const matchedIdx = queue.findIndex((t) => t.id === fresh.id);
       if (matchedIdx >= 0) {
         currentIndex = matchedIdx;
@@ -1951,11 +2150,17 @@
     getPlaybackConfig().then((cfg) => {
       if (!disposed) playbackConfig = cfg;
     }).catch(() => {});
+    getTrayConfig().then((cfg) => {
+      if (!disposed) trayConfig = cfg;
+    }).catch(() => {});
     getMuzoStatus().then((st) => {
       if (!disposed) muzoStatus = st;
     }).catch(() => {});
     getAccountsLibrary().then((lib) => {
       if (!disposed) accountsLibrary = lib;
+    }).catch(() => {});
+    getLocalPlaylists().then((list) => {
+      if (!disposed) localPlaylists = list;
     }).catch(() => {});
     refreshDownloadsState();
     refreshDiscordRpcStatus();
@@ -1972,6 +2177,27 @@
       "sonido://accounts-updated",
       (event) => {
         accountsLibrary = event.payload;
+      },
+    );
+
+    const unlistenLocalPlaylistsPromise = listen<PlaylistSummary[]>(
+      "sonido://local-playlists-updated",
+      (event) => {
+        localPlaylists = event.payload;
+      },
+    );
+
+    const unlistenTrayConfigPromise = listen<TrayConfig>(
+      "sonido://tray-config-updated",
+      (event) => {
+        trayConfig = event.payload;
+      },
+    );
+
+    const unlistenMiniPlayerPromise = listen<boolean>(
+      "sonido://mini-player",
+      (event) => {
+        miniPlayerOpen = event.payload;
       },
     );
 
@@ -2021,6 +2247,7 @@
       (event) => {
         const nextTrack = event.payload.track;
         stagedNextTrackId = null;
+        resetLyricsOffsetForTrack(nextTrack.id);
         playedHistoryKeys.add(normalizeSongKey(nextTrack.title, nextTrack.artist));
         listenTrackId = nextTrack.id;
         listenAccumMs = 0;
@@ -2192,12 +2419,18 @@
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code === "Escape" && playlistModalOpen) {
+        e.preventDefault();
+        playlistModalOpen = false;
+        return;
+      }
       if (e.code === "Escape" && showWhatsNewModal) {
         e.preventDefault();
         dismissWhatsNewModal();
         return;
       }
       if (e.code === "Escape" && activeTab === "stage") {
+        if (document.querySelector(".np-pop-scrim")) return;
         e.preventDefault();
         void exitNowPlayingStage();
         return;
@@ -2279,6 +2512,7 @@
     return () => {
       disposed = true;
       if (startupUpdateTimer) window.clearTimeout(startupUpdateTimer);
+      if (playlistToastTimer) window.clearTimeout(playlistToastTimer);
       window.clearInterval(endCheckTimer);
       window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("keyup", onKeyUp, true);
@@ -2298,6 +2532,9 @@
       unlistenMuzoPromise.then((u) => u());
       unlistenTransitionPromise.then((u) => u());
       unlistenAccountsPromise.then((u) => u());
+      unlistenLocalPlaylistsPromise.then((u) => u());
+      unlistenTrayConfigPromise.then((u) => u());
+      unlistenMiniPlayerPromise.then((u) => u());
       unlistenDownloadsPromise.then((u) => u());
       disposeCipherBridge();
       disposeSmoothScroll();
@@ -2323,7 +2560,22 @@
   }}
 />
 
-{#if cinemaOpen}
+{#if miniPlayerOpen}
+  <MiniPlayer
+    {currentTrack}
+    coverUrl={coverFor(currentTrack) ?? sonidoLogo}
+    {isPlaying}
+    positionMs={smoothPosMs}
+    {durationMs}
+    accentHex={palette.hexes[0]}
+    onTogglePlay={handleTogglePlay}
+    onPrev={handlePrev}
+    onNext={handleNext}
+    onSeek={(ms) => void handleSeekCommitMs(ms)}
+    onExpand={() => void setMiniPlayer(false)}
+    onHideToTray={() => void hideToTray()}
+  />
+{:else if cinemaOpen}
   <div class="cinema-shell">
     <CinemaStage
       theme={cinemaTheme}
@@ -2376,6 +2628,11 @@
       lyrics={activeDisplayLyrics}
       activeLyricText={activeLyricIndex >= 0 ? (activeDisplayLyrics?.lines[activeLyricIndex]?.text ?? "") : ""}
       offsetMs={lyricsConfig.offsetMs}
+      {lyricsConfig}
+      lyricsProviders={availableLyricsProviders}
+      romanizeEnabled={romanizeLyrics}
+      hasRomanized={hasRomanizedLyrics}
+      isRefreshingLyrics={isLoadingLyrics}
       {lowEndMode}
       {uiStyle}
       paused={!uiVisible || !uiFocused}
@@ -2394,6 +2651,10 @@
       {volume}
       onVolumeChange={setAppVolume}
       onOffsetDelta={(delta) => updateLyricsConfig({ offsetMs: lyricsConfig.offsetMs + delta })}
+      onResetOffset={() => updateLyricsConfig({ offsetMs: 0 })}
+      onToggleRomanize={() => (romanizeLyrics = !romanizeLyrics)}
+      onSelectLyricsProvider={(id) => void selectLyricsProvider(id)}
+      onRefreshLyrics={() => void handleRefreshLyrics()}
       onOpenLyrics={() => {
         if (stageFullscreen) void toggleStageFullscreen();
         activeTab = "lyrics";
@@ -3093,6 +3354,16 @@
                         <button
                           type="button"
                           role="menuitem"
+                          onclick={() => {
+                            openTrackMenuKey = null;
+                            openAddToPlaylistModal(track);
+                          }}
+                        >
+                          Add to Playlist…
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
                           disabled={isDl || track.cached}
                           onclick={() => {
                             openTrackMenuKey = null;
@@ -3121,6 +3392,7 @@
           {sonidoLogo}
           {palette}
           {accountsLibrary}
+          {localPlaylists}
           {downloadedTracks}
           {downloadingIds}
           activeSourceTab={librarySourceTab}
@@ -3143,6 +3415,11 @@
             playlistTracks = [];
           }}
           onRefreshPlaylist={() => void refreshSelectedPlaylistQuietly()}
+          onOpenCreatePlaylist={(defaultProvider) => openCreatePlaylistModal(defaultProvider ?? "local")}
+          onOpenAddToPlaylist={openAddToPlaylistModal}
+          onRenameLocalPlaylist={handleRenameLocalPlaylist}
+          onDeleteLocalPlaylist={handleDeleteLocalPlaylist}
+          onRemoveTrackFromPlaylist={handleRemoveTrackFromPlaylist}
           onPlayPlaylistTracks={handlePlayPlaylistTracks}
           onQueuePlaylistTracks={handleQueuePlaylistTracks}
           onDownloadTrack={handleDownloadTrack}
@@ -3151,6 +3428,7 @@
           onClearDownloads={handleClearCache}
           onPlayTrackItem={handlePlaySearchResult}
           onPlayIndex={playQueueIndex}
+          onReorderQueue={handleReorderQueue}
           onRemoveQueueIndex={handleRemoveFromQueue}
           onClearQueue={handleClearQueue}
           onToggleShuffle={() => toggleShuffle(true)}
@@ -3318,6 +3596,7 @@
           {preferredDevice}
           {resolverStatus}
           {discordRpcStatus}
+          {trayConfig}
           {muzoStatus}
           {playbackConfig}
           {appUpdate}
@@ -3340,6 +3619,20 @@
           onSetDownloadConfig={handleSetDownloadConfig}
           onSetDiscordRpcConfig={handleSetDiscordRpcConfig}
           onRefreshDiscordRpcStatus={refreshDiscordRpcStatus}
+          onSetTrayConfig={async (cfg) => {
+            trayConfig = cfg;
+            try {
+              trayConfig = await setTrayConfig(cfg);
+            } catch (e) {
+              errorMsg = String(e);
+            }
+          }}
+          onOpenMiniPlayer={async () => {
+            await setMiniPlayer(true);
+          }}
+          onHideToTray={async () => {
+            await hideToTray();
+          }}
           onSetMuzoConfig={handleSetMuzoConfig}
           onRefreshMuzoUsage={handleRefreshMuzoUsage}
           onClearMuzoKey={handleClearMuzoKey}
@@ -3510,6 +3803,28 @@
     </div>
   </footer>
 </div>
+{/if}
+
+{#if playlistModalOpen}
+  <PlaylistModal
+    mode={playlistModalMode}
+    track={playlistModalTrack}
+    defaultProvider={playlistModalDefaultProvider}
+    {localPlaylists}
+    {accountsLibrary}
+    {sonidoLogo}
+    onClose={() => (playlistModalOpen = false)}
+    onCreatePlaylist={handleCreatePlaylist}
+    onAddTrack={handleAddTrackToPlaylist}
+    onOpenSettings={() => {
+      playlistModalOpen = false;
+      activeTab = "settings";
+    }}
+  />
+{/if}
+
+{#if playlistToast}
+  <div class="playlist-toast" role="status" aria-live="polite">{playlistToast}</div>
 {/if}
 
 {#if showWhatsNewModal}
@@ -4903,5 +5218,22 @@
     color: var(--accent-contrast);
     font-size: 0.84rem;
     font-weight: 600;
+  }
+
+  .playlist-toast {
+    position: fixed;
+    left: 50%;
+    bottom: 108px;
+    transform: translateX(-50%);
+    z-index: 95;
+    padding: 10px 18px;
+    border-radius: 999px;
+    background: var(--bg-popover, rgba(24, 24, 30, 0.96));
+    border: 1px solid var(--glass-border-strong, rgba(255, 255, 255, 0.2));
+    color: var(--text-primary);
+    font-size: 0.82rem;
+    font-weight: 600;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42);
+    pointer-events: none;
   }
 </style>

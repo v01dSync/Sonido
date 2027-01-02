@@ -29,7 +29,7 @@
 
 Sonido is a fast, native desktop music player built with **Rust**, **Tauri v2**, and **Svelte 5** for Windows. It pairs high-fidelity native audio playback and 64-bit real-time DSP with **two complete UI styles** — **Apple Liquid Glass** (default) and **Material 3 Expressive** with **dynamic song-color theming** across both Dark and Light modes.
 
-Designed for both everyday listening and audiophile tuning, Sonido brings together YouTube Music and Spotify integration, optional BYOK lossless FLAC streaming, gapless playback with equal-power crossfade & loudness normalization, smart queue continuation, repeat-listen offline downloads with cached synced lyrics, a 10-band AutoEQ parametric equalizer, word-by-word synchronized lyrics with transliteration, Cinema Stage visualizers, custom image/GIF/video wallpapers, multi-monitor ambient edge glow, and Discord Rich Presence in one lightweight native app.
+Designed for both everyday listening and audiophile tuning, Sonido brings together YouTube Music and Spotify integration with **two-way playlist creation & sync** (plus mixed **Local** playlists), optional BYOK lossless FLAC streaming, gapless playback with equal-power crossfade & loudness normalization, smart queue continuation with drag-and-drop reordering, repeat-listen offline downloads with cached synced lyrics, a 10-band AutoEQ parametric equalizer, multi-provider word/syllable-synced lyrics with transliteration, Cinema Stage visualizers, custom image/GIF/video wallpapers, multi-monitor ambient edge glow, a **Windows system tray icon & compact always-on-top mini-player**, and Discord Rich Presence in one lightweight native app.
 
 ---
 
@@ -39,7 +39,7 @@ Designed for both everyday listening and audiophile tuning, Sonido brings togeth
   <tr>
     <td width="50%" align="center">
       <img src="docs/screenshots/now-playing.png" alt="Sonido Now Playing — Artist Backdrop Stage" width="100%" />
-      <br /><sub><strong>Now Playing (Liquid Glass · Artist Stage)</strong> — High-res artist portrait, mirrored spectrum bars, halo rings, vertical volume slider, and smooth gliding synced lyrics</sub>
+      <br /><sub><strong>Now Playing (Liquid Glass · Artist Stage)</strong> — High-res artist portrait, mirrored spectrum bars, halo rings, YTM Premium 259 kbps telemetry, and feathered song-color Hindi/Indic word-glow lyrics</sub>
     </td>
     <td width="50%" align="center">
       <img src="docs/screenshots/now-playing-m3.png" alt="Sonido Now Playing — Material 3 Duotone Horizon" width="100%" />
@@ -88,7 +88,9 @@ Designed for both everyday listening and audiophile tuning, Sonido brings togeth
 - **Gapless Playback** (sample-accurate transition clock), **Equal-Power Crossfade** (`1–12s`), and **Loudness Normalization**
 - Native multi-format local playback (`MP3`, `FLAC`, `M4A`, `AAC`, `OGG`, `WAV`, `ALAC`)
 - Background-resilient Windows real-time audio priority &amp; larger ring-buffer headroom
-- Smart **Auto-Add (`∞`)** continuation, **Shuffle**, **Repeat (`Off` / `All` / `One`)**, and queue management
+- Smart **Auto-Add (`∞`)** continuation, **Shuffle**, **Repeat (`Off` / `All` / `One`)**, **drag-and-drop queue reordering** (`⋮⋮` handle &amp; `Alt+↑/↓`), and queue management
+- **Windows system tray icon** (Show/Hide, Play/Pause, Next, Previous, Mini-Player, Close-to-Tray toggle, Quit) &amp; compact always-on-top **Mini-Player** mode
+- Verified **YTM Premium 256 kbps (`itag 141`)** streaming &amp; quality-aware caching/refreshing
 - Repeat-listen auto-downloading &amp; offline downloads with priority lyrics caching (**Syllable → Word → Line → Plain**)
 - Drag-and-drop files/folders and system media key controls
 
@@ -109,10 +111,11 @@ Designed for both everyday listening and audiophile tuning, Sonido brings togeth
     <td width="50%" valign="top">
 
 #### Lyrics & Cinema Stage
-- Word- and syllable-level synced lyrics with multi-provider switching &amp; feathered song-color word glow
-- One-click **Romanize** transliteration &amp; matra-safe Devanagari/Indic/CJK rendering
+- **Multi-provider word- &amp; syllable-synced lyrics** (**LRC Red TTML**, **PaxSenix Apple TTML**, **BetterLyrics**, **KuGou Syllable KRC**, **LyricsPlus**, **SimpMusic**, **QQ Music**, **LastWave**, **NetEase YRC**, **LRCLIB**, **YouTube Music**, plus optional **Musixmatch Richsync**) with strict edition &amp; duration matching
+- Feathered song-color word glow, one-click **Romanize** transliteration &amp; matra-safe Devanagari/Indic/CJK rendering
 - Continuous fluid word-lift &amp; wobble sweep (including proportional word sweep for line-synced tracks)
-- Click-any-line seek, live timing offset (`-0.25s` / `+0.25s`), and `.lrc` support
+- Click-any-line seek, live timing offset (`-0.25s` / `+0.25s`, **auto-resets on song change**), and `.lrc` support
+- Compact **Now Playing Settings popover** (frosted glassmorphic in **Liquid Glass**, dynamic song-color in **Material 3**) with drawer-style provider picker
 - Always-on-top floating desktop lyrics overlay with click-through lock
 - Fullscreen **Cinema Stage** (`Constellation`, `Editorial`, `Messages`, and `Code IDE`)
 
@@ -120,8 +123,10 @@ Designed for both everyday listening and audiophile tuning, Sonido brings togeth
     <td width="50%" valign="top">
 
 #### Library & Accounts
+- **Create &amp; Sync Playlists** across **Local** (offline mix with rename/delete), **YouTube Music**, and **Spotify** (with automatic cross-service track matching, rootlist syncing &amp; `spclient` fallback)
+- **Add to Playlist (`+`)** from Queue, Search, Downloads, and Playlists, plus remove-track support
 - **YouTube Music** account sync for playlists, liked songs, and quick picks
-- **Spotify** integration + direct playlist, album, and track link import
+- **Spotify** integration with silent web-session token refresh + direct playlist, album, and track link import
 - Blended cross-provider **Home** speed dial &amp; taste recommendations with **Refresh Discover** button
 - Multi-provider **Discover** search (**YouTube Music All + Songs**, **JioSaavn**, **iTunes**) with original-first ranking &amp; official studio audio (`ATV`) matching
 - Configurable offline storage cap with automatic least-heard cleanup

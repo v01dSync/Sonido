@@ -4,6 +4,7 @@ mod media_controls;
 mod metadata;
 mod models;
 mod sources;
+mod tray;
 mod visuals;
 
 use std::path::PathBuf;
@@ -20,7 +21,7 @@ use media_controls::SystemMediaManager;
 use metadata::{read_track_loudness_db, read_track_metadata, scan_audio_folder};
 use models::{
     AudioDeviceInfo, AudioFrame, DownloadedTrackItem, LyricsTrack, PlaybackConfig,
-    PlaybackSnapshot, ResolverStatus, SyncedLibraryPayload, TrackInfo,
+    PlaybackSnapshot, PlaylistSummary, ResolverStatus, SyncedLibraryPayload, TrackInfo,
 };
 use sources::accounts::{
     extract_sapisid, fetch_spotify_oembed_thumb, format_cookies_to_header,
@@ -29,9 +30,11 @@ use sources::accounts::{
 use sources::cache::{AudioCacheManager, StreamPlayTarget};
 use sources::lyrics::{resolve_lyrics_for_track, LyricsCacheManager};
 use sources::muzo::{register_muzo_status_emitter, set_global_muzo, MuzoManager, MuzoStatus};
+use sources::playlists::LocalPlaylistsManager;
 use sources::puller::{
-    resolve_audio_stream, resolve_audio_stream_with_options, resolve_video_id, ResolvedStream,
+    resolve_audio_stream_with_options, resolve_video_id, ResolvedStream,
 };
+use tray::{hide_main_to_tray, TrayConfig, TrayManager};
 use sources::search::search_music;
 use visuals::artist_art::{ArtistArtCache, ArtistArtEvent};
 use visuals::background::{
@@ -51,6 +54,7 @@ pub struct AppState {
     pub engine: Arc<AudioEngine>,
     pub media: Arc<SystemMediaManager>,
     pub discord: Arc<DiscordRpcManager>,
+    pub tray: Arc<TrayManager>,
     pub http: reqwest::Client,
     pub cache: Arc<AudioCacheManager>,
     pub lyrics_cache: Arc<LyricsCacheManager>,
@@ -65,11 +69,261 @@ pub struct AppState {
     pub playback_config_path: PathBuf,
     pub bg_dir: PathBuf,
     pub accounts: Arc<AccountsManager>,
+    pub local_playlists: Arc<LocalPlaylistsManager>,
     pub muzo: Arc<MuzoManager>,
 }
 
 const YTM_LOGIN_WINDOW_LABEL: &str = "ytm-login";
 const SPOTIFY_LOGIN_WINDOW_LABEL: &str = "spotify-login";
+const SPOTIFY_REFRESH_WINDOW_LABEL: &str = "spotify-token-refresh";
+
+async fn refresh_spotify_web_token_via_webview(
+    app: AppHandle,
+    _sp_dc: String,
+    lock: Arc<tokio::sync::Mutex<()>>,
+) -> Result<(String, Option<String>, u64), String> {
+    let _guard = lock.lock().await;
+    if let Some(old) = app.get_webview_window(SPOTIFY_REFRESH_WINDOW_LABEL) {
+        let _ = old.close();
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    }
+
+    let url = Url::parse("https://open.spotify.com/")
+        .map_err(|e| format!("Invalid Spotify URL: {e}"))?;
+
+    let init_script = r#"
+(function () {
+  if (window.__sonidoSpRefreshInit) return;
+  window.__sonidoSpRefreshInit = true;
+  const store = (window.__sonidoSpRefreshStore = {
+    accessToken: "",
+    clientToken: "",
+    expiresAtMs: 0,
+  });
+
+  function readSessionScript() {
+    try {
+      const el = document.getElementById("session");
+      if (!el || !el.textContent) return;
+      const data = JSON.parse(el.textContent);
+      if (data && data.accessToken && data.isAnonymous !== true) {
+        store.accessToken = String(data.accessToken);
+        if (data.accessTokenExpirationTimestampMs) {
+          store.expiresAtMs = Number(data.accessTokenExpirationTimestampMs) || 0;
+        }
+      }
+    } catch (_) {}
+  }
+
+  function inspectHeader(name, val) {
+    if (!name || !val) return;
+    const k = String(name).toLowerCase();
+    const v = String(val);
+    if (k === "authorization" && v.startsWith("Bearer ") && v.length > 24) {
+      store.accessToken = v.slice(7).trim();
+    } else if (k === "client-token" && v.length > 10) {
+      store.clientToken = v.trim();
+    }
+  }
+
+  const origFetch = window.fetch;
+  if (typeof origFetch === "function") {
+    window.fetch = function (input, init) {
+      try {
+        const hdrs = (init && init.headers) || (input && input.headers);
+        if (hdrs) {
+          if (typeof hdrs.forEach === "function") {
+            hdrs.forEach((v, k) => inspectHeader(k, v));
+          } else if (Array.isArray(hdrs)) {
+            for (const pair of hdrs) {
+              if (pair && pair.length >= 2) inspectHeader(pair[0], pair[1]);
+            }
+          } else {
+            for (const k of Object.keys(hdrs)) inspectHeader(k, hdrs[k]);
+          }
+        }
+      } catch (_) {}
+      return origFetch.apply(this, arguments);
+    };
+  }
+
+  const origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
+  XMLHttpRequest.prototype.setRequestHeader = function (name, value) {
+    try { inspectHeader(name, value); } catch (_) {}
+    return origSetHeader.apply(this, arguments);
+  };
+
+  window.__sonidoReadRefreshAuth = function () {
+    readSessionScript();
+    return {
+      accessToken: store.accessToken || "",
+      clientToken: store.clientToken || "",
+      expiresAtMs: store.expiresAtMs || 0,
+    };
+  };
+
+  readSessionScript();
+  document.addEventListener("DOMContentLoaded", readSessionScript);
+})();
+"#;
+
+    let win = WebviewWindowBuilder::new(&app, SPOTIFY_REFRESH_WINDOW_LABEL, WebviewUrl::External(url.clone()))
+        .title("Refreshing Spotify Session")
+        .inner_size(900.0, 680.0)
+        .visible(false)
+        .focused(false)
+        .skip_taskbar(true)
+        .initialization_script(init_script)
+        .build()
+        .map_err(|e| format!("Failed opening Spotify token refresh window: {e}"))?;
+
+    let mut result: Result<(String, Option<String>, u64), String> = Err(String::from(
+        "Spotify web session expired. Open Settings → Spotify → click \"Sign in with Spotify Web\" to reconnect.",
+    ));
+    let mut saw_sp_dc = false;
+
+    for tick in 0..38 {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        if let Ok(cookies) = win.cookies_for_url(url.clone()) {
+            if cookies
+                .iter()
+                .any(|c| c.name() == "sp_dc" && !c.value().is_empty())
+            {
+                saw_sp_dc = true;
+            }
+        }
+        // Fail fast if WebView2 has no signed-in Spotify cookie after ~3.6s
+        if !saw_sp_dc && tick >= 9 {
+            result = Err(String::from(
+                "Spotify Web session needs sign-in. Open Settings → Spotify → click \"Sign in with Spotify Web\" once to refresh.",
+            ));
+            break;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+        let tx_cell = std::sync::Mutex::new(Some(tx));
+        if win
+            .eval_with_callback(
+                "window.__sonidoReadRefreshAuth ? window.__sonidoReadRefreshAuth() : null",
+                move |raw| {
+                    if let Ok(mut g) = tx_cell.lock() {
+                        if let Some(sender) = g.take() {
+                            let _ = sender.send(raw);
+                        }
+                    }
+                },
+            )
+            .is_err()
+        {
+            continue;
+        }
+        let Ok(raw_json) = rx.await else {
+            continue;
+        };
+        let mut parsed = serde_json::from_str::<serde_json::Value>(&raw_json).ok();
+        if let Some(serde_json::Value::String(inner)) = parsed.as_ref() {
+            parsed = serde_json::from_str::<serde_json::Value>(inner).ok();
+        }
+        let Some(obj) = parsed else {
+            continue;
+        };
+        let access_token = obj
+            .get("accessToken")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !access_token.is_empty() {
+            let client_token = obj
+                .get("clientToken")
+                .and_then(|x| x.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let now_epoch_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            let expires_at_ms = obj
+                .get("expiresAtMs")
+                .and_then(|x| x.as_u64())
+                .filter(|&v| v > now_epoch_ms + 60_000)
+                .unwrap_or_else(|| now_epoch_ms.saturating_add(3_000_000));
+            result = Ok((access_token, client_token, expires_at_ms));
+            break;
+        }
+    }
+
+    let _ = win.close();
+    result
+}
+
+async fn find_spotify_track_via_webview(
+    app: AppHandle,
+    query: String,
+    lock: Arc<tokio::sync::Mutex<()>>,
+) -> Result<String, String> {
+    let _guard = lock.lock().await;
+    if let Some(old) = app.get_webview_window(SPOTIFY_REFRESH_WINDOW_LABEL) {
+        let _ = old.close();
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    }
+
+    let encoded: String = query
+        .bytes()
+        .flat_map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                vec![b as char]
+            }
+            b' ' => vec!['%', '2', '0'],
+            other => format!("%{other:02X}").chars().collect(),
+        })
+        .collect();
+    let search_url = format!("https://open.spotify.com/search/{encoded}/tracks");
+    let url = Url::parse(&search_url).map_err(|e| format!("Invalid Spotify search URL: {e}"))?;
+
+    let win = WebviewWindowBuilder::new(&app, SPOTIFY_REFRESH_WINDOW_LABEL, WebviewUrl::External(url))
+        .title("Searching Spotify")
+        .inner_size(900.0, 680.0)
+        .visible(false)
+        .focused(false)
+        .skip_taskbar(true)
+        .build()
+        .map_err(|e| format!("Failed opening Spotify search helper: {e}"))?;
+
+    let mut found: Option<String> = None;
+    for _ in 0..25 {
+        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+        let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+        let tx_cell = std::sync::Mutex::new(Some(tx));
+        let js = r#"(function(){
+            const link = document.querySelector('main a[href^="/track/"], [data-testid="tracklist-row"] a[href^="/track/"], a[href*="/track/"]');
+            if (!link) return "";
+            const m = String(link.getAttribute("href") || "").match(/\/track\/([A-Za-z0-9]+)/);
+            return m ? m[1] : "";
+        })()"#;
+        if win
+            .eval_with_callback(js, move |raw| {
+                if let Ok(mut g) = tx_cell.lock() {
+                    if let Some(sender) = g.take() {
+                        let _ = sender.send(raw);
+                    }
+                }
+            })
+            .is_err()
+        {
+            continue;
+        }
+        if let Ok(raw) = rx.await {
+            let trimmed = raw.trim().trim_matches('"').trim();
+            if trimmed.len() >= 15 && trimmed.chars().all(|c| c.is_ascii_alphanumeric()) {
+                found = Some(trimmed.to_string());
+                break;
+            }
+        }
+    }
+
+    let _ = win.close();
+    found.ok_or_else(|| format!("Could not find \"{query}\" on Spotify right now."))
+}
 
 impl AppState {
     fn resolver_status(&self) -> ResolverStatus {
@@ -207,7 +461,7 @@ async fn resolve_best_stream(
     state: &AppState,
     track: &TrackInfo,
     video_id: &str,
-) -> Result<ResolvedStream, String> {
+) -> Result<(ResolvedStream, bool), String> {
     let quality = state.engine.get_playback_config().preferred_audio_quality;
     let try_muzo = matches!(quality.as_str(), "highest" | "lossless" | "320k");
     let aac_only = quality == "320k";
@@ -218,10 +472,11 @@ async fn resolve_best_stream(
             .resolve_stream(&state.http, video_id, aac_only)
             .await
         {
-            return Ok(lossless_or_aac);
+            return Ok((lossless_or_aac, allow_premium));
         }
     }
-    resolve_audio_stream_with_options(&state.http, track, allow_premium).await
+    let resolved = resolve_audio_stream_with_options(&state.http, track, allow_premium).await?;
+    Ok((resolved, allow_premium))
 }
 
 fn spawn_download_lyrics(
@@ -1188,16 +1443,217 @@ async fn open_ytm_login_window(app: AppHandle, state: State<'_, AppState>) -> Re
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CreatePlaylistResult {
+    playlist: PlaylistSummary,
+    synced_library: SyncedLibraryPayload,
+    local_playlists: Vec<PlaylistSummary>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlaylistMutationResult {
+    playlist_id: String,
+    provider: String,
+    track_count: usize,
+    added: bool,
+    synced_library: SyncedLibraryPayload,
+    local_playlists: Vec<PlaylistSummary>,
+}
+
+#[tauri::command]
+fn get_local_playlists(state: State<'_, AppState>) -> Vec<PlaylistSummary> {
+    state.local_playlists.list_summaries()
+}
+
+#[tauri::command]
+async fn create_playlist(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    provider: String,
+    title: String,
+    description: Option<String>,
+    is_public: Option<bool>,
+) -> Result<CreatePlaylistResult, String> {
+    let desc = description.unwrap_or_default();
+    let public = is_public.unwrap_or(false);
+    let playlist = match provider.as_str() {
+        "local" => {
+            let p = state.local_playlists.create(&title, &desc)?;
+            let local_list = state.local_playlists.list_summaries();
+            let _ = app.emit("sonido://local-playlists-updated", &local_list);
+            p
+        }
+        "ytm" => {
+            let p = state
+                .accounts
+                .create_ytm_playlist(&state.http, &title, &desc, public)
+                .await?;
+            let mut lib = state.accounts.payload();
+            mark_payload_cached(&state.cache, &mut lib);
+            let _ = app.emit("sonido://accounts-updated", &lib);
+            p
+        }
+        "spotify" => {
+            let p = state
+                .accounts
+                .create_spotify_playlist(&state.http, &title, &desc, public)
+                .await?;
+            let mut lib = state.accounts.payload();
+            mark_payload_cached(&state.cache, &mut lib);
+            let _ = app.emit("sonido://accounts-updated", &lib);
+            p
+        }
+        other => return Err(format!("Unsupported playlist provider: {other}")),
+    };
+    let mut synced_library = state.accounts.payload();
+    mark_payload_cached(&state.cache, &mut synced_library);
+    let local_playlists = state.local_playlists.list_summaries();
+    Ok(CreatePlaylistResult {
+        playlist,
+        synced_library,
+        local_playlists,
+    })
+}
+
+#[tauri::command]
+fn rename_local_playlist(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    playlist_id: String,
+    title: String,
+) -> Result<Vec<PlaylistSummary>, String> {
+    let list = state.local_playlists.rename(&playlist_id, &title)?;
+    let _ = app.emit("sonido://local-playlists-updated", &list);
+    Ok(list)
+}
+
+#[tauri::command]
+fn delete_local_playlist(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    playlist_id: String,
+) -> Result<Vec<PlaylistSummary>, String> {
+    let list = state.local_playlists.delete(&playlist_id)?;
+    let _ = app.emit("sonido://local-playlists-updated", &list);
+    Ok(list)
+}
+
+#[tauri::command]
+async fn add_track_to_playlist(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    provider: String,
+    playlist_id: String,
+    track: TrackInfo,
+) -> Result<PlaylistMutationResult, String> {
+    let (track_count, added) = match provider.as_str() {
+        "local" => {
+            let res = state.local_playlists.add_track(&playlist_id, track)?;
+            let local_list = state.local_playlists.list_summaries();
+            let _ = app.emit("sonido://local-playlists-updated", &local_list);
+            res
+        }
+        "ytm" => {
+            let count = state
+                .accounts
+                .add_track_to_ytm_playlist(&state.http, &playlist_id, &track)
+                .await?;
+            let mut lib = state.accounts.payload();
+            mark_payload_cached(&state.cache, &mut lib);
+            let _ = app.emit("sonido://accounts-updated", &lib);
+            (count, true)
+        }
+        "spotify" => {
+            let count = state
+                .accounts
+                .add_track_to_spotify_playlist(&state.http, &playlist_id, &track)
+                .await?;
+            let mut lib = state.accounts.payload();
+            mark_payload_cached(&state.cache, &mut lib);
+            let _ = app.emit("sonido://accounts-updated", &lib);
+            (count, true)
+        }
+        other => return Err(format!("Unsupported playlist provider: {other}")),
+    };
+    let mut synced_library = state.accounts.payload();
+    mark_payload_cached(&state.cache, &mut synced_library);
+    let local_playlists = state.local_playlists.list_summaries();
+    Ok(PlaylistMutationResult {
+        playlist_id,
+        provider,
+        track_count,
+        added,
+        synced_library,
+        local_playlists,
+    })
+}
+
+#[tauri::command]
+async fn remove_track_from_playlist(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    provider: String,
+    playlist_id: String,
+    track: TrackInfo,
+) -> Result<PlaylistMutationResult, String> {
+    let track_count = match provider.as_str() {
+        "local" => {
+            let count = state.local_playlists.remove_track(&playlist_id, &track.id)?;
+            let local_list = state.local_playlists.list_summaries();
+            let _ = app.emit("sonido://local-playlists-updated", &local_list);
+            count
+        }
+        "ytm" => {
+            let count = state
+                .accounts
+                .remove_track_from_ytm_playlist(&state.http, &playlist_id, &track)
+                .await?;
+            let mut lib = state.accounts.payload();
+            mark_payload_cached(&state.cache, &mut lib);
+            let _ = app.emit("sonido://accounts-updated", &lib);
+            count
+        }
+        "spotify" => {
+            let count = state
+                .accounts
+                .remove_track_from_spotify_playlist(&state.http, &playlist_id, &track)
+                .await?;
+            let mut lib = state.accounts.payload();
+            mark_payload_cached(&state.cache, &mut lib);
+            let _ = app.emit("sonido://accounts-updated", &lib);
+            count
+        }
+        other => return Err(format!("Unsupported playlist provider: {other}")),
+    };
+    let mut synced_library = state.accounts.payload();
+    mark_payload_cached(&state.cache, &mut synced_library);
+    let local_playlists = state.local_playlists.list_summaries();
+    Ok(PlaylistMutationResult {
+        playlist_id,
+        provider,
+        track_count,
+        added: false,
+        synced_library,
+        local_playlists,
+    })
+}
+
 #[tauri::command]
 async fn get_playlist_tracks(
     state: State<'_, AppState>,
     provider: String,
     playlist_id: String,
 ) -> Result<Vec<TrackInfo>, String> {
-    let mut tracks = state
-        .accounts
-        .fetch_playlist_tracks(&state.http, &provider, &playlist_id)
-        .await?;
+    let mut tracks = if provider == "local" {
+        state.local_playlists.get_tracks(&playlist_id)?
+    } else {
+        state
+            .accounts
+            .fetch_playlist_tracks(&state.http, &provider, &playlist_id)
+            .await?
+    };
     mark_cached_flags(&state.cache, &mut tracks);
     Ok(tracks)
 }
@@ -1226,9 +1682,11 @@ async fn play_track(
         spawn_lyrics_refresh(app, &state, fresh_meta.clone());
         state.media.update_metadata(&fresh_meta);
         state.discord.update_metadata(&fresh_meta);
+        state.tray.update_metadata(&fresh_meta);
         let snap = state.engine.load_and_play_file(pb, fresh_meta, loudness_db)?;
         state.media.update_playback(snap.is_playing, snap.position_ms);
         state.discord.update_playback(snap.is_playing, snap.position_ms);
+        state.tray.update_playback(snap.is_playing);
         return Ok(snap);
     }
 
@@ -1252,9 +1710,11 @@ async fn play_track(
         spawn_lyrics_refresh(app, &state, track.clone());
         state.media.update_metadata(&track);
         state.discord.update_metadata(&track);
+        state.tray.update_metadata(&track);
         let snap = state.engine.load_and_play_file(cached_path, track, loudness_db)?;
         state.media.update_playback(snap.is_playing, snap.position_ms);
         state.discord.update_playback(snap.is_playing, snap.position_ms);
+        state.tray.update_playback(snap.is_playing);
         return Ok(snap);
     }
 
@@ -1288,22 +1748,25 @@ async fn play_track(
         spawn_lyrics_refresh(app, &state, track.clone());
         state.media.update_metadata(&track);
         state.discord.update_metadata(&track);
+        state.tray.update_metadata(&track);
         let snap = state.engine.load_and_play_file(cached_path, track, loudness_db)?;
         state.media.update_playback(snap.is_playing, snap.position_ms);
         state.discord.update_playback(snap.is_playing, snap.position_ms);
+        state.tray.update_playback(snap.is_playing);
         return Ok(snap);
     }
 
-    let resolved = resolve_best_stream(&state, &track, &video_id).await?;
+    let (resolved, allow_premium) = resolve_best_stream(&state, &track, &video_id).await?;
     let stream_loudness_db = resolved.loudness_db;
     match state
         .cache
-        .start_or_attach_with_options(
+        .start_or_attach_with_quality(
             &state.http,
             &resolved.video_id,
             &resolved,
             Some(track.clone()),
             false,
+            allow_premium,
         )
         .await?
     {
@@ -1316,9 +1779,11 @@ async fn play_track(
             spawn_lyrics_refresh(app, &state, track.clone());
             state.media.update_metadata(&track);
             state.discord.update_metadata(&track);
+            state.tray.update_metadata(&track);
             let snap = state.engine.load_and_play_file(path, track, loudness_db)?;
             state.media.update_playback(snap.is_playing, snap.position_ms);
             state.discord.update_playback(snap.is_playing, snap.position_ms);
+            state.tray.update_playback(snap.is_playing);
             Ok(snap)
         }
         StreamPlayTarget::Progressive(prog_source) => {
@@ -1329,6 +1794,7 @@ async fn play_track(
             spawn_lyrics_refresh(app, &state, track.clone());
             state.media.update_metadata(&track);
             state.discord.update_metadata(&track);
+            state.tray.update_metadata(&track);
             let snap = state.engine.load_and_play_stream(
                 Box::new(prog_source),
                 resolved.ext,
@@ -1340,6 +1806,7 @@ async fn play_track(
             )?;
             state.media.update_playback(snap.is_playing, snap.position_ms);
             state.discord.update_playback(snap.is_playing, snap.position_ms);
+            state.tray.update_playback(snap.is_playing);
             Ok(snap)
         }
     }
@@ -1408,16 +1875,17 @@ async fn queue_next_track(
         return state.engine.queue_next_file(cached_path, track, loudness_db);
     }
 
-    let resolved = resolve_best_stream(&state, &track, &video_id).await?;
+    let (resolved, allow_premium) = resolve_best_stream(&state, &track, &video_id).await?;
     let stream_loudness_db = resolved.loudness_db;
     match state
         .cache
-        .start_or_attach_with_options(
+        .start_or_attach_with_quality(
             &state.http,
             &resolved.video_id,
             &resolved,
             Some(track.clone()),
             false,
+            allow_premium,
         )
         .await?
     {
@@ -1460,16 +1928,17 @@ async fn prefetch_track(state: State<'_, AppState>, track: TrackInfo) -> Result<
         return Ok(());
     }
     let mut track_with_id = track;
-    track_with_id.source_id = Some(video_id);
-    let resolved = resolve_audio_stream(&state.http, &track_with_id).await?;
+    track_with_id.source_id = Some(video_id.clone());
+    let (resolved, allow_premium) = resolve_best_stream(&state, &track_with_id, &video_id).await?;
     let _ = state
         .cache
-        .start_or_attach_with_options(
+        .start_or_attach_with_quality(
             &state.http,
             &resolved.video_id,
             &resolved,
             Some(track_with_id),
             false,
+            allow_premium,
         )
         .await?;
     Ok(())
@@ -1488,9 +1957,11 @@ fn play_file(
     spawn_lyrics_refresh(app, &state, track.clone());
     state.media.update_metadata(&track);
     state.discord.update_metadata(&track);
+    state.tray.update_metadata(&track);
     let snap = state.engine.load_and_play_file(pb, track, loudness_db)?;
     state.media.update_playback(snap.is_playing, snap.position_ms);
     state.discord.update_playback(snap.is_playing, snap.position_ms);
+    state.tray.update_playback(snap.is_playing);
     Ok(snap)
 }
 
@@ -1499,6 +1970,7 @@ fn toggle_play_pause(state: State<'_, AppState>) -> PlaybackSnapshot {
     let snap = state.engine.toggle_play_pause();
     state.media.update_playback(snap.is_playing, snap.position_ms);
     state.discord.update_playback(snap.is_playing, snap.position_ms);
+    state.tray.update_playback(snap.is_playing);
     snap
 }
 
@@ -1507,6 +1979,7 @@ fn set_playing(state: State<'_, AppState>, playing: bool) -> PlaybackSnapshot {
     let snap = state.engine.set_playing(playing);
     state.media.update_playback(snap.is_playing, snap.position_ms);
     state.discord.update_playback(snap.is_playing, snap.position_ms);
+    state.tray.update_playback(snap.is_playing);
     snap
 }
 
@@ -1515,6 +1988,7 @@ fn seek_to(state: State<'_, AppState>, position_ms: u64) -> Result<PlaybackSnaps
     let snap = state.engine.seek_to(position_ms)?;
     state.media.update_playback(snap.is_playing, snap.position_ms);
     state.discord.update_playback(snap.is_playing, snap.position_ms);
+    state.tray.update_playback(snap.is_playing);
     Ok(snap)
 }
 
@@ -1528,6 +2002,7 @@ fn stop_playback(state: State<'_, AppState>) -> PlaybackSnapshot {
     let snap = state.engine.stop();
     state.media.update_playback(false, 0);
     state.discord.clear_presence();
+    state.tray.clear_metadata();
     snap
 }
 
@@ -1572,9 +2047,13 @@ async fn download_track(
             }
         }
     }
-    let resolved = match resolve_video_id(&state.http, &track).await {
+    let (resolved, allow_premium) = match resolve_video_id(&state.http, &track).await {
         Ok(vid) => resolve_best_stream(&state, &track, &vid).await?,
-        Err(_) => resolve_audio_stream(&state.http, &track).await?,
+        Err(_) => {
+            let allow = state.engine.get_playback_config().preferred_audio_quality != "128k";
+            let res = resolve_audio_stream_with_options(&state.http, &track, allow).await?;
+            (res, allow)
+        }
     };
     if track.source != "spotify" {
         track.source_id = Some(resolved.video_id.clone());
@@ -1582,12 +2061,13 @@ async fn download_track(
     let lyrics_track = track.clone();
     match state
         .cache
-        .start_or_attach_with_options(
+        .start_or_attach_with_quality(
             &state.http,
             &resolved.video_id,
             &resolved,
             Some(track),
             true,
+            allow_premium,
         )
         .await?
     {
@@ -1708,6 +2188,46 @@ fn set_discord_rpc_config(
     state.discord.set_config(config)
 }
 
+#[tauri::command]
+fn get_tray_config(state: State<'_, AppState>) -> TrayConfig {
+    state.tray.config()
+}
+
+#[tauri::command]
+fn set_tray_config(state: State<'_, AppState>, config: TrayConfig) -> TrayConfig {
+    state.tray.set_config(config)
+}
+
+#[tauri::command]
+fn set_mini_player(app: AppHandle, state: State<'_, AppState>, enabled: bool) -> bool {
+    state.tray.set_mini_player(&app, enabled)
+}
+
+#[tauri::command]
+fn hide_to_tray(app: AppHandle, state: State<'_, AppState>) {
+    state.engine.set_ui_focused(false);
+    hide_main_to_tray(&app);
+}
+
+fn shutdown_aux_windows(app: &AppHandle) {
+    if let Some(st) = app.try_state::<AppState>() {
+        st.discord.shutdown();
+    }
+    close_all_glow_windows(app);
+    if let Some(lyrics) = app.get_webview_window(LYRICS_WINDOW_LABEL) {
+        let _ = lyrics.close();
+    }
+    if let Some(ytm_login) = app.get_webview_window(YTM_LOGIN_WINDOW_LABEL) {
+        let _ = ytm_login.close();
+    }
+    if let Some(sp_login) = app.get_webview_window(SPOTIFY_LOGIN_WINDOW_LABEL) {
+        let _ = sp_login.close();
+    }
+    if let Some(sp_refresh) = app.get_webview_window(SPOTIFY_REFRESH_WINDOW_LABEL) {
+        let _ = sp_refresh.close();
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let engine = Arc::new(
@@ -1751,6 +2271,20 @@ pub fn run() {
             crate::sources::puller::register_ytm_cipher_emitter(move |req| {
                 let _ = cipher_app.emit("sonido://ytm-cipher-req", &req);
             });
+            let sp_refresh_app = app.handle().clone();
+            let sp_refresh_lock = Arc::new(tokio::sync::Mutex::new(()));
+            let sp_find_app = app.handle().clone();
+            let sp_find_lock = Arc::clone(&sp_refresh_lock);
+            crate::sources::accounts::register_spotify_web_refresher(move |sp_dc| {
+                let app_clone = sp_refresh_app.clone();
+                let lock_clone = Arc::clone(&sp_refresh_lock);
+                refresh_spotify_web_token_via_webview(app_clone, sp_dc, lock_clone)
+            });
+            crate::sources::accounts::register_spotify_track_finder(move |query| {
+                let app_clone = sp_find_app.clone();
+                let lock_clone = Arc::clone(&sp_find_lock);
+                find_spotify_track_via_webview(app_clone, query, lock_clone)
+            });
 
             let app_data = app
                 .path()
@@ -1763,7 +2297,14 @@ pub fn run() {
             let playback_config_path = app_data.join("playback_config.json");
             let bg_dir = app_data.join("backgrounds");
             let discord_config_path = app_data.join("discord_rpc.json");
+            let tray_config_path = app_data.join("tray_config.json");
             let accounts = Arc::new(AccountsManager::new(app_data.join("accounts.dat")));
+            let local_playlists = Arc::new(LocalPlaylistsManager::new(
+                app_data.join("local_playlists.json"),
+            ));
+            if let Ok(mxm_tok) = std::fs::read_to_string(app_data.join("musixmatch_token.dat")) {
+                crate::sources::lyrics::set_musixmatch_user_token(Some(mxm_tok));
+            }
             let muzo = Arc::new(MuzoManager::new(app_data.join("muzo_config.dat")));
             set_global_muzo(Arc::clone(&muzo));
             let muzo_app = app.handle().clone();
@@ -1778,6 +2319,8 @@ pub fn run() {
                 });
             }
             let discord = Arc::new(DiscordRpcManager::new(discord_config_path));
+            let tray = Arc::new(TrayManager::new(tray_config_path));
+            let _ = tray.init(app.handle(), Arc::new(shutdown_aux_windows));
 
             if let Ok(raw) = std::fs::read_to_string(&eq_config_path) {
                 if let Ok(saved_eq) = serde_json::from_str::<EqConfig>(&raw) {
@@ -1800,10 +2343,12 @@ pub fn run() {
                 if let Some(st) = transition_app.try_state::<AppState>() {
                     st.media.update_metadata(&event.track);
                     st.discord.update_metadata(&event.track);
+                    st.tray.update_metadata(&event.track);
                     st.media
                         .update_playback(event.snapshot.is_playing, event.snapshot.position_ms);
                     st.discord
                         .update_playback(event.snapshot.is_playing, event.snapshot.position_ms);
+                    st.tray.update_playback(event.snapshot.is_playing);
                     spawn_palette_refresh(transition_app.clone(), &st, event.track.clone());
                     spawn_artist_art_refresh(transition_app.clone(), &st, event.track.clone());
                     spawn_lyrics_refresh(transition_app.clone(), &st, event.track.clone());
@@ -1828,6 +2373,7 @@ pub fn run() {
                 engine,
                 media: Arc::clone(&media),
                 discord,
+                tray,
                 http,
                 cache,
                 lyrics_cache: Arc::new(LyricsCacheManager::new(lyrics_cache_dir)),
@@ -1842,6 +2388,7 @@ pub fn run() {
                 playback_config_path,
                 bg_dir,
                 accounts,
+                local_playlists,
                 muzo,
             });
 
@@ -1888,17 +2435,14 @@ pub fn run() {
         .on_window_event(|window, event| {
             if window.label() == "main" {
                 match event {
-                    WindowEvent::CloseRequested { .. } => {
-                        window.app_handle().state::<AppState>().discord.shutdown();
-                        close_all_glow_windows(window.app_handle());
-                        if let Some(lyrics) = window.app_handle().get_webview_window(LYRICS_WINDOW_LABEL) {
-                            let _ = lyrics.close();
-                        }
-                        if let Some(ytm_login) = window.app_handle().get_webview_window(YTM_LOGIN_WINDOW_LABEL) {
-                            let _ = ytm_login.close();
-                        }
-                        if let Some(sp_login) = window.app_handle().get_webview_window(SPOTIFY_LOGIN_WINDOW_LABEL) {
-                            let _ = sp_login.close();
+                    WindowEvent::CloseRequested { api, .. } => {
+                        let app_handle = window.app_handle();
+                        if app_handle.state::<AppState>().tray.should_hide_on_close() {
+                            api.prevent_close();
+                            app_handle.state::<AppState>().engine.set_ui_focused(false);
+                            hide_main_to_tray(app_handle);
+                        } else {
+                            shutdown_aux_windows(app_handle);
                         }
                     }
                     WindowEvent::Moved(_) => {
@@ -1983,6 +2527,12 @@ pub fn run() {
             connect_ytm_cookies,
             disconnect_ytm_account,
             open_ytm_login_window,
+            get_local_playlists,
+            create_playlist,
+            rename_local_playlist,
+            delete_local_playlist,
+            add_track_to_playlist,
+            remove_track_from_playlist,
             get_playlist_tracks,
             play_track,
             prefetch_track,
@@ -2003,6 +2553,10 @@ pub fn run() {
             submit_ytm_cipher_result,
             get_discord_rpc_status,
             set_discord_rpc_config,
+            get_tray_config,
+            set_tray_config,
+            set_mini_player,
+            hide_to_tray,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Sonido");
@@ -2037,7 +2591,9 @@ mod live_e2e_tests {
             let first = &results[0];
             println!("Found: {} - {} ({:?})", first.artist, first.title, first.source_id);
 
-            let resolved = resolve_audio_stream(&http, first).await.expect("resolve failed");
+            let resolved = resolve_audio_stream_with_options(&http, first, true)
+                .await
+                .expect("resolve failed");
             println!("Resolved ext={} len={:?}", resolved.ext, resolved.content_length);
 
             match cache

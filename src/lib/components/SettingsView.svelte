@@ -16,6 +16,7 @@
     PreferredAudioQuality,
     ResolverStatus,
     SyncedLibraryPayload,
+    TrayConfig,
   } from "../types";
 
   interface Props {
@@ -31,6 +32,7 @@
     preferredDevice: string | null;
     resolverStatus: ResolverStatus | null;
     discordRpcStatus: DiscordRpcStatus | null;
+    trayConfig: TrayConfig;
     muzoStatus: MuzoStatus;
     playbackConfig: PlaybackConfig;
     appUpdate: AppUpdateState;
@@ -53,6 +55,9 @@
     onSetDownloadConfig: (maxBytes?: number, autoCachePlays?: number) => Promise<void>;
     onSetDiscordRpcConfig: (config: DiscordRpcConfig) => Promise<void>;
     onRefreshDiscordRpcStatus: () => void;
+    onSetTrayConfig: (config: TrayConfig) => Promise<void>;
+    onOpenMiniPlayer: () => Promise<void>;
+    onHideToTray: () => Promise<void>;
     onSetMuzoConfig: (params: {
       enabled?: boolean;
       apiKey?: string;
@@ -93,6 +98,7 @@
     preferredDevice,
     resolverStatus,
     discordRpcStatus,
+    trayConfig,
     muzoStatus,
     playbackConfig,
     appUpdate,
@@ -115,6 +121,9 @@
     onSetDownloadConfig,
     onSetDiscordRpcConfig,
     onRefreshDiscordRpcStatus,
+    onSetTrayConfig,
+    onOpenMiniPlayer,
+    onHideToTray,
     onSetMuzoConfig,
     onRefreshMuzoUsage,
     onClearMuzoKey,
@@ -1655,6 +1664,50 @@
       {#if discordRpcStatus?.lastError && activeDiscordCfg.enabled && !discordRpcStatus.connected}
         <p class="dl-hint">{discordRpcStatus.lastError}. Make sure Discord desktop app is open.</p>
       {/if}
+    </div>
+
+    <!-- System Tray & Mini-Player -->
+    <div class="glass-card span-wide">
+      <div class="card-top">
+        <div>
+          <div class="eq-title-row">
+            <h3>System Tray &amp; Mini-Player</h3>
+            <span class="eq-badge" class:active={trayConfig.minimizeToTray}>
+              {trayConfig.minimizeToTray ? "CLOSE TO TRAY" : "EXIT ON CLOSE"}
+            </span>
+          </div>
+          <p>
+            Keep Sonido running in the Windows notification tray when you close the window, or switch to a compact always-on-top mini-player.
+          </p>
+        </div>
+        <button
+          type="button"
+          class="ios-switch"
+          class:on={trayConfig.minimizeToTray}
+          aria-label="Toggle close to system tray"
+          aria-pressed={trayConfig.minimizeToTray}
+          onclick={() => onSetTrayConfig({ minimizeToTray: !trayConfig.minimizeToTray })}
+        >
+          <span class="knob"></span>
+        </button>
+      </div>
+
+      <div class="dl-settings-rows">
+        <div class="dl-setting-group">
+          <span class="dl-label">Quick Controls</span>
+          <div class="dl-pills">
+            <button type="button" class="glass-btn" onclick={onOpenMiniPlayer}>
+              Open Mini-Player
+            </button>
+            <button type="button" class="glass-btn" onclick={onHideToTray}>
+              Hide to Tray
+            </button>
+          </div>
+        </div>
+      </div>
+      <p class="dl-hint">
+        Right-click the Sonido tray icon anytime for Play/Pause, Next, Previous, Mini-Player, or Quit. Left-click to restore the window.
+      </p>
     </div>
 
     <!-- Software Updates (Update button is strictly in Settings only) -->

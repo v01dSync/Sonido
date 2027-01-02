@@ -1,8 +1,10 @@
 use std::collections::HashSet;
+use std::future::Future;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -19,7 +21,42 @@ use crate::sources::search::{search_ytm_innertube, upgrade_artwork_url};
 pub const SPOTIFY_REDIRECT_URI: &str = "http://127.0.0.1:43821/callback";
 pub const SPOTIFY_CALLBACK_ADDR: &str = "127.0.0.1:43821";
 const SPOTIFY_SCOPES: &str =
-    "user-read-private user-library-read playlist-read-private playlist-read-collaborative user-read-recently-played";
+    "user-read-private user-library-read playlist-read-private playlist-read-collaborative playlist-modify-public playlist-modify-private user-read-recently-played";
+
+pub type SpotifyWebTokenRefresher = Arc<
+    dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<(String, Option<String>, u64), String>> + Send>>
+        + Send
+        + Sync,
+>;
+
+pub type SpotifyTrackFinder = Arc<
+    dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>>
+        + Send
+        + Sync,
+>;
+
+static SPOTIFY_WEB_REFRESHER: OnceLock<SpotifyWebTokenRefresher> = OnceLock::new();
+static SPOTIFY_TRACK_FINDER: OnceLock<SpotifyTrackFinder> = OnceLock::new();
+
+/// Registers the hidden WebView2 Spotify web-token refresher used when
+/// `open.spotify.com` HTML omits the legacy `<script id="session">` payload.
+pub fn register_spotify_web_refresher<F, Fut>(f: F)
+where
+    F: Fn(String) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<(String, Option<String>, u64), String>> + Send + 'static,
+{
+    let _ = SPOTIFY_WEB_REFRESHER.set(Arc::new(move |sp_dc| Box::pin(f(sp_dc))));
+}
+
+/// Registers the hidden WebView2 Spotify track lookup used when `api.spotify.com/v1/search`
+/// returns HTTP 429 on web-player sessions.
+pub fn register_spotify_track_finder<F, Fut>(f: F)
+where
+    F: Fn(String) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<String, String>> + Send + 'static,
+{
+    let _ = SPOTIFY_TRACK_FINDER.set(Arc::new(move |query| Box::pin(f(query))));
+}
 
 const YTM_CLIENT_NAME: &str = "WEB_REMIX";
 const YTM_CLIENT_VERSION: &str = "1.20241127.01.00";
@@ -522,9 +559,11 @@ impl AccountsManager {
                 "Missing Spotify 'sp_dc' cookie. Paste your sp_dc value, Cookie header, or Cookie-Editor JSON from open.spotify.com.",
             )
         })?;
-        let (access_token, web_cid, expires_at_ms) = fetch_spotify_web_token_from_sp_dc(client, &sp_dc).await?;
+        let (access_token, web_cid, expires_at_ms) =
+            fetch_spotify_web_token_from_sp_dc(client, &sp_dc).await?;
         let client_token = match web_cid.as_deref() {
-            Some(cid) => fetch_spotify_client_token(client, cid).await,
+            Some(cid) if !cid.starts_with("ct:") => fetch_spotify_client_token(client, cid).await,
+            Some(cid) => cid.strip_prefix("ct:").map(str::to_string),
             None => None,
         };
         self.connect_spotify_web_session(
@@ -588,7 +627,7 @@ impl AccountsManager {
         // Live-refresh imported Spotify playlists/albums so newly added songs appear on sync
         // (prefers full paginated Spotify API when connected, falls back to embed HTML).
         let mut refreshed_any = false;
-        let cooldown_active = {
+        let mut cooldown_active = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             now_ms() < guard.spotify_rate_limited_until_ms
         };
@@ -606,10 +645,14 @@ impl AccountsManager {
             let mut live_tracks: Option<Vec<TrackInfo>> = None;
             if let Some(ref sp_sess) = sp_for_refresh {
                 if !cooldown_active && imp.kind == "playlist" {
-                    if let Ok(t) = fetch_spotify_playlist_tracks(client, sp_sess, &imp.id).await {
-                        if !t.is_empty() {
-                            live_tracks = Some(t);
+                    match fetch_spotify_playlist_tracks(client, sp_sess, &imp.id).await {
+                        Ok(t) if !t.is_empty() => live_tracks = Some(t),
+                        Err(e) if e.contains("429") => {
+                            cooldown_active = true;
+                            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.spotify_rate_limited_until_ms = now_ms().saturating_add(600_000);
                         }
+                        _ => {}
                     }
                 }
             }
@@ -1137,7 +1180,57 @@ impl AccountsManager {
                     guard.stored.spotify = Some(sp.clone());
                     let _ = save_stored_accounts(&self.store_path, &guard.stored);
                 }
-                fetch_spotify_playlist_tracks(client, &sp, playlist_id).await
+                match fetch_spotify_playlist_tracks(client, &sp, playlist_id).await {
+                    Ok(tracks) => Ok(tracks),
+                    Err(e) if e.contains("429") => {
+                        // Fallback 1: check cached tracks (e.g. created/updated while api.spotify.com is rate-limited)
+                        let cached_opt = {
+                            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                            let from_imp = guard
+                                .stored
+                                .imported_spotify_playlists
+                                .iter()
+                                .find(|p| p.id == playlist_id)
+                                .map(|p| p.tracks.clone());
+                            let known_empty = guard.playlists.iter().any(|p| {
+                                p.provider == "spotify" && p.id == playlist_id && p.track_count == 0
+                            });
+                            (from_imp, known_empty)
+                        };
+                        // Fallback 2: public embed HTML (zero api.spotify.com 429)
+                        let embed_url = format!(
+                            "https://open.spotify.com/embed/playlist/{}",
+                            url_encode(playlist_id)
+                        );
+                        if let Ok(resp) = client
+                            .get(&embed_url)
+                            .header("User-Agent", BROWSER_UA)
+                            .timeout(Duration::from_secs(12))
+                            .send()
+                            .await
+                        {
+                            if resp.status().is_success() {
+                                if let Ok(html) = resp.text().await {
+                                    if let Ok(parsed) =
+                                        parse_spotify_embed_html("playlist", playlist_id, &html)
+                                    {
+                                        if !parsed.tracks.is_empty() {
+                                            return Ok(parsed.tracks);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(cached_tracks) = cached_opt.0 {
+                            return Ok(cached_tracks);
+                        }
+                        if cached_opt.1 {
+                            return Ok(Vec::new());
+                        }
+                        Err(format_spotify_write_error(&e))
+                    }
+                    Err(e) => Err(e),
+                }
             }
             "ytm" => {
                 let ytm = {
@@ -1188,6 +1281,588 @@ impl AccountsManager {
         let ts = now_secs();
         let auth = build_sapisidhash(&ytm.sapisid, ts);
         Some((ytm.cookie_header.clone(), auth))
+    }
+
+    pub async fn create_ytm_playlist(
+        &self,
+        client: &reqwest::Client,
+        title: &str,
+        description: &str,
+        is_public: bool,
+    ) -> Result<PlaylistSummary, String> {
+        let clean_title = title.trim();
+        if clean_title.is_empty() {
+            return Err(String::from("Playlist name cannot be empty."));
+        }
+        let ytm = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .stored
+                .youtube_music
+                .clone()
+                .ok_or_else(|| String::from("Connect your YouTube Music account in Settings first."))?
+        };
+        let body = json!({
+            "context": ytm_context(),
+            "title": clean_title,
+            "description": description.trim(),
+            "privacyStatus": if is_public { "PUBLIC" } else { "PRIVATE" }
+        });
+        let root = ytm_auth_post(
+            client,
+            "playlist/create",
+            &ytm.cookie_header,
+            &ytm.sapisid,
+            body,
+        )
+        .await?;
+        let raw_id = parse_ytm_create_playlist_id(&root).ok_or_else(|| {
+            String::from("YouTube Music did not return a playlist ID. Make sure your session is signed in.")
+        })?;
+        let browse_id = if raw_id.starts_with("VL") {
+            raw_id
+        } else {
+            format!("VL{raw_id}")
+        };
+        let summary = PlaylistSummary {
+            id: browse_id,
+            provider: String::from("ytm"),
+            title: clean_title.to_string(),
+            subtitle: Some(if is_public {
+                String::from("Public · YouTube Music")
+            } else {
+                String::from("Private · YouTube Music")
+            }),
+            cover_url: None,
+            track_count: 0,
+            is_liked_songs: false,
+        };
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let insert_at = guard
+                .playlists
+                .iter()
+                .position(|p| p.provider == "ytm" && p.is_liked_songs)
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            guard.playlists.insert(insert_at, summary.clone());
+            guard.ytm_status.playlist_count = guard
+                .playlists
+                .iter()
+                .filter(|p| p.provider == "ytm")
+                .count();
+        }
+        Ok(summary)
+    }
+
+    pub async fn add_track_to_ytm_playlist(
+        &self,
+        client: &reqwest::Client,
+        playlist_id: &str,
+        track: &TrackInfo,
+    ) -> Result<usize, String> {
+        if playlist_id == "FEmusic_liked_videos" || playlist_id == "VLLM" || playlist_id == "LM" {
+            return Err(String::from("Choose a regular YouTube Music playlist to add tracks."));
+        }
+        let ytm = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .stored
+                .youtube_music
+                .clone()
+                .ok_or_else(|| String::from("Connect your YouTube Music account in Settings first."))?
+        };
+        let video_id = crate::sources::puller::resolve_video_id(client, track).await?;
+        let raw_playlist_id = playlist_id.strip_prefix("VL").unwrap_or(playlist_id);
+        let body = json!({
+            "context": ytm_context(),
+            "playlistId": raw_playlist_id,
+            "actions": [{
+                "addedVideoId": video_id,
+                "action": "ACTION_ADD_VIDEO"
+            }]
+        });
+        let resp = ytm_auth_post(
+            client,
+            "browse/edit_playlist",
+            &ytm.cookie_header,
+            &ytm.sapisid,
+            body,
+        )
+        .await?;
+        let status = resp.get("status").and_then(|s| s.as_str()).unwrap_or("");
+        if !status.is_empty() && status != "STATUS_SUCCEEDED" {
+            return Err(format!(
+                "YouTube Music could not add this track to the playlist ({status}). Make sure you own this playlist."
+            ));
+        }
+        let mut count = 0usize;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pl) = guard.playlists.iter_mut().find(|p| {
+            p.provider == "ytm"
+                && (p.id == playlist_id || p.id.strip_prefix("VL") == Some(raw_playlist_id))
+        }) {
+            pl.track_count = pl.track_count.saturating_add(1);
+            if pl.cover_url.is_none() {
+                pl.cover_url = track.cover_url.clone();
+            }
+            count = pl.track_count;
+        }
+        Ok(count)
+    }
+
+    pub async fn remove_track_from_ytm_playlist(
+        &self,
+        client: &reqwest::Client,
+        playlist_id: &str,
+        track: &TrackInfo,
+    ) -> Result<usize, String> {
+        if playlist_id == "FEmusic_liked_videos" || playlist_id == "VLLM" || playlist_id == "LM" {
+            return Err(String::from("Removing from Liked Music is not supported here."));
+        }
+        let ytm = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .stored
+                .youtube_music
+                .clone()
+                .ok_or_else(|| String::from("Connect your YouTube Music account in Settings first."))?
+        };
+        let video_id = track
+            .source_id
+            .clone()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| String::from("Track is missing a YouTube Music video ID."))?;
+        let raw_playlist_id = playlist_id.strip_prefix("VL").unwrap_or(playlist_id);
+        let browse_id = format!("VL{raw_playlist_id}");
+        let browse_body = json!({
+            "context": ytm_context(),
+            "browseId": browse_id
+        });
+        let browse_root = ytm_auth_post(
+            client,
+            "browse",
+            &ytm.cookie_header,
+            &ytm.sapisid,
+            browse_body,
+        )
+        .await?;
+        let set_video_id = find_ytm_set_video_id(&browse_root, &video_id).ok_or_else(|| {
+            String::from("Could not locate this track entry in the YouTube Music playlist (it may be read-only).")
+        })?;
+        let edit_body = json!({
+            "context": ytm_context(),
+            "playlistId": raw_playlist_id,
+            "actions": [{
+                "removedVideoId": video_id,
+                "setVideoId": set_video_id,
+                "action": "ACTION_REMOVE_VIDEO"
+            }]
+        });
+        let resp = ytm_auth_post(
+            client,
+            "browse/edit_playlist",
+            &ytm.cookie_header,
+            &ytm.sapisid,
+            edit_body,
+        )
+        .await?;
+        let status = resp.get("status").and_then(|s| s.as_str()).unwrap_or("");
+        if !status.is_empty() && status != "STATUS_SUCCEEDED" {
+            return Err(format!("YouTube Music refused removal ({status})."));
+        }
+        let mut count = 0usize;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pl) = guard.playlists.iter_mut().find(|p| {
+            p.provider == "ytm"
+                && (p.id == playlist_id || p.id.strip_prefix("VL") == Some(raw_playlist_id))
+        }) {
+            pl.track_count = pl.track_count.saturating_sub(1);
+            count = pl.track_count;
+        }
+        Ok(count)
+    }
+
+    pub async fn create_spotify_playlist(
+        &self,
+        client: &reqwest::Client,
+        title: &str,
+        description: &str,
+        is_public: bool,
+    ) -> Result<PlaylistSummary, String> {
+        let clean_title = title.trim();
+        if clean_title.is_empty() {
+            return Err(String::from("Playlist name cannot be empty."));
+        }
+        let (mut sp, cid) = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                guard.stored.spotify.clone().ok_or_else(|| {
+                    String::from(
+                        "Connect your Spotify account in Settings first to create playlists on Spotify.",
+                    )
+                })?,
+                guard.stored.spotify_client_id.clone(),
+            )
+        };
+        if ensure_fresh_spotify(client, &mut sp, &cid).await? {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.stored.spotify = Some(sp.clone());
+            let _ = save_stored_accounts(&self.store_path, &guard.stored);
+        }
+
+        let payload = json!({
+            "name": clean_title,
+            "description": description.trim(),
+            "public": is_public
+        });
+
+        let created_json = match spotify_write_json(
+            client,
+            &sp,
+            reqwest::Method::POST,
+            "https://api.spotify.com/v1/me/playlists",
+            &payload,
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(first_err) if first_err.contains("429") && sp.auth_mode == "web" => {
+                // Spotify Web sessions hit strict 429 limits on api.spotify.com — use spclient playlist/v2 directly.
+                let created_id =
+                    spclient_create_playlist(client, &sp, clean_title, description.trim()).await?;
+                json!({
+                    "id": created_id,
+                    "name": clean_title,
+                    "owner": { "display_name": sp.display_name.clone().unwrap_or_else(|| String::from("Spotify")) },
+                    "tracks": { "total": 0 }
+                })
+            }
+            Err(first_err) if first_err.contains("401") && sp.auth_mode == "web" => {
+                sp.expires_at_ms = 0;
+                ensure_fresh_spotify(client, &mut sp, &cid).await?;
+                {
+                    let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.stored.spotify = Some(sp.clone());
+                    let _ = save_stored_accounts(&self.store_path, &guard.stored);
+                }
+                match spotify_write_json(
+                    client,
+                    &sp,
+                    reqwest::Method::POST,
+                    "https://api.spotify.com/v1/me/playlists",
+                    &payload,
+                )
+                .await
+                {
+                    Ok(v) => v,
+                    Err(retry_err) if retry_err.contains("429") => {
+                        let created_id =
+                            spclient_create_playlist(client, &sp, clean_title, description.trim())
+                                .await?;
+                        json!({
+                            "id": created_id,
+                            "name": clean_title,
+                            "owner": { "display_name": sp.display_name.clone().unwrap_or_else(|| String::from("Spotify")) },
+                            "tracks": { "total": 0 }
+                        })
+                    }
+                    Err(e) => return Err(format_spotify_write_error(&e)),
+                }
+            }
+            Err(first_err) if first_err.contains("404") || first_err.contains("405") || first_err.contains("403") => {
+                let me = spotify_get_json(client, &sp, "https://api.spotify.com/v1/me")
+                    .await
+                    .map_err(|_| format_spotify_write_error(&first_err))?;
+                let user_id = me
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format_spotify_write_error(&first_err))?;
+                let url = format!(
+                    "https://api.spotify.com/v1/users/{}/playlists",
+                    url_encode(user_id)
+                );
+                spotify_write_json(client, &sp, reqwest::Method::POST, &url, &payload)
+                    .await
+                    .map_err(|e| format_spotify_write_error(&e))?
+            }
+            Err(e) => return Err(format_spotify_write_error(&e)),
+        };
+
+        let summary = parse_spotify_single_playlist_json(&created_json)
+            .ok_or_else(|| String::from("Spotify did not return the created playlist details."))?;
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .playlists
+                .retain(|p| !(p.provider == "spotify" && p.id == summary.id));
+            let insert_at = guard
+                .playlists
+                .iter()
+                .position(|p| p.provider == "spotify" && p.is_liked_songs)
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            guard.playlists.insert(insert_at, summary.clone());
+            guard.spotify_status.playlist_count = guard
+                .playlists
+                .iter()
+                .filter(|p| p.provider == "spotify")
+                .count();
+            // Cache created playlist locally so it survives restarts & opens cleanly even during api.spotify.com 429 cooldowns
+            if !guard
+                .stored
+                .imported_spotify_playlists
+                .iter()
+                .any(|p| p.id == summary.id)
+            {
+                guard
+                    .stored
+                    .imported_spotify_playlists
+                    .push(ImportedSpotifyPlaylist {
+                        id: summary.id.clone(),
+                        kind: String::from("playlist"),
+                        title: summary.title.clone(),
+                        subtitle: summary.subtitle.clone(),
+                        cover_url: summary.cover_url.clone(),
+                        tracks: Vec::new(),
+                    });
+                let _ = save_stored_accounts(&self.store_path, &guard.stored);
+            }
+        }
+        Ok(summary)
+    }
+
+    pub async fn add_track_to_spotify_playlist(
+        &self,
+        client: &reqwest::Client,
+        playlist_id: &str,
+        track: &TrackInfo,
+    ) -> Result<usize, String> {
+        if playlist_id == "__liked__" {
+            return Err(String::from("Choose a Spotify playlist to add tracks."));
+        }
+        let raw_id = playlist_id.strip_prefix("imported:").unwrap_or(playlist_id);
+        let (mut sp, cid) = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                guard.stored.spotify.clone().ok_or_else(|| {
+                    String::from(
+                        "Connect your Spotify account in Settings first to add songs to Spotify playlists.",
+                    )
+                })?,
+                guard.stored.spotify_client_id.clone(),
+            )
+        };
+        if ensure_fresh_spotify(client, &mut sp, &cid).await? {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.stored.spotify = Some(sp.clone());
+            let _ = save_stored_accounts(&self.store_path, &guard.stored);
+        }
+
+        let sp_track_id = if track.source == "spotify" {
+            track.source_id.clone().filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        let sp_track_id = match sp_track_id {
+            Some(id) => id,
+            None => {
+                let query = if track.artist.trim().is_empty() {
+                    track.title.clone()
+                } else {
+                    format!("{} {}", track.artist, track.title)
+                };
+                match search_spotify_tracks(client, &sp, &query).await {
+                    Ok(hits) => hits
+                        .into_iter()
+                        .find_map(|t| t.source_id.filter(|s| !s.is_empty()))
+                        .ok_or_else(|| {
+                            format!(
+                                "Could not find \"{}\" on Spotify to add to this playlist.",
+                                track.title
+                            )
+                        })?,
+                    Err(search_err) if search_err.contains("429") => {
+                        if let Some(finder) = SPOTIFY_TRACK_FINDER.get() {
+                            finder(query).await?
+                        } else {
+                            return Err(format_spotify_write_error(&search_err));
+                        }
+                    }
+                    Err(e) => return Err(format_spotify_write_error(&e)),
+                }
+            }
+        };
+
+        let items_url = format!(
+            "https://api.spotify.com/v1/playlists/{}/items",
+            url_encode(raw_id)
+        );
+        let tracks_url = format!(
+            "https://api.spotify.com/v1/playlists/{}/tracks",
+            url_encode(raw_id)
+        );
+        let track_uri = format!("spotify:track:{sp_track_id}");
+        let body = json!({
+            "uris": [track_uri]
+        });
+        let add_res = match spotify_write_json(
+            client,
+            &sp,
+            reqwest::Method::POST,
+            &items_url,
+            &body,
+        )
+        .await
+        {
+            Ok(v) => Ok(v),
+            Err(e) if e.contains("404") || e.contains("405") => {
+                spotify_write_json(client, &sp, reqwest::Method::POST, &tracks_url, &body).await
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(err) = add_res {
+            if err.contains("429") && sp.auth_mode == "web" {
+                spclient_add_track_to_playlist(client, &sp, raw_id, &sp_track_id).await?;
+            } else {
+                return Err(format_spotify_write_error(&err));
+            }
+        }
+
+        let mut count = 0usize;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut updated_store = false;
+        if let Some(imp) = guard
+            .stored
+            .imported_spotify_playlists
+            .iter_mut()
+            .find(|p| p.id == raw_id)
+        {
+            let exists = imp
+                .tracks
+                .iter()
+                .any(|t| t.source_id.as_deref() == Some(sp_track_id.as_str()));
+            if !exists {
+                let mut saved_track = track.clone();
+                saved_track.id = format!("sp_{sp_track_id}");
+                saved_track.source = String::from("spotify");
+                saved_track.source_id = Some(sp_track_id.clone());
+                imp.tracks.push(saved_track);
+                updated_store = true;
+            }
+            count = imp.tracks.len();
+        }
+        if updated_store {
+            let _ = save_stored_accounts(&self.store_path, &guard.stored);
+        }
+        if let Some(pl) = guard.playlists.iter_mut().find(|p| {
+            p.provider == "spotify" && (p.id == playlist_id || p.id == raw_id)
+        }) {
+            pl.track_count = if count > 0 {
+                count
+            } else {
+                pl.track_count.saturating_add(1)
+            };
+            if pl.cover_url.is_none() {
+                pl.cover_url = track.cover_url.clone();
+            }
+            count = pl.track_count;
+        }
+        Ok(count)
+    }
+
+    pub async fn remove_track_from_spotify_playlist(
+        &self,
+        client: &reqwest::Client,
+        playlist_id: &str,
+        track: &TrackInfo,
+    ) -> Result<usize, String> {
+        if playlist_id == "__liked__" {
+            return Err(String::from("Removing from Liked Songs is not supported here."));
+        }
+        let raw_id = playlist_id.strip_prefix("imported:").unwrap_or(playlist_id);
+        let sp_track_id = track
+            .source_id
+            .clone()
+            .filter(|s| !s.is_empty() && track.source == "spotify")
+            .ok_or_else(|| String::from("Track is missing a Spotify ID."))?;
+        let (mut sp, cid) = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                guard.stored.spotify.clone().ok_or_else(|| {
+                    String::from("Connect your Spotify account in Settings first.")
+                })?,
+                guard.stored.spotify_client_id.clone(),
+            )
+        };
+        if ensure_fresh_spotify(client, &mut sp, &cid).await? {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.stored.spotify = Some(sp.clone());
+            let _ = save_stored_accounts(&self.store_path, &guard.stored);
+        }
+        let items_url = format!(
+            "https://api.spotify.com/v1/playlists/{}/items",
+            url_encode(raw_id)
+        );
+        let tracks_url = format!(
+            "https://api.spotify.com/v1/playlists/{}/tracks",
+            url_encode(raw_id)
+        );
+        let body = json!({
+            "tracks": [{ "uri": format!("spotify:track:{sp_track_id}") }]
+        });
+        let del_res = match spotify_write_json(
+            client,
+            &sp,
+            reqwest::Method::DELETE,
+            &items_url,
+            &body,
+        )
+        .await
+        {
+            Ok(v) => Ok(v),
+            Err(e) if e.contains("404") || e.contains("405") => {
+                spotify_write_json(client, &sp, reqwest::Method::DELETE, &tracks_url, &body).await
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(err) = del_res {
+            if err.contains("429") && sp.auth_mode == "web" {
+                spclient_remove_track_from_playlist(client, &sp, raw_id, &sp_track_id).await?;
+            } else {
+                return Err(format_spotify_write_error(&err));
+            }
+        }
+
+        let mut count = 0usize;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut updated_store = false;
+        if let Some(imp) = guard
+            .stored
+            .imported_spotify_playlists
+            .iter_mut()
+            .find(|p| p.id == raw_id)
+        {
+            imp.tracks
+                .retain(|t| t.source_id.as_deref() != Some(sp_track_id.as_str()));
+            count = imp.tracks.len();
+            updated_store = true;
+        }
+        if updated_store {
+            let _ = save_stored_accounts(&self.store_path, &guard.stored);
+        }
+        if let Some(pl) = guard.playlists.iter_mut().find(|p| {
+            p.provider == "spotify" && (p.id == playlist_id || p.id == raw_id)
+        }) {
+            pl.track_count = if updated_store {
+                count
+            } else {
+                pl.track_count.saturating_sub(1)
+            };
+            count = pl.track_count;
+        }
+        Ok(count)
     }
 }
 
@@ -1416,15 +2091,19 @@ async fn ensure_fresh_spotify(
     if session.auth_mode == "web" {
         let Some(ref sp_dc) = session.sp_dc.clone() else {
             return Err(String::from(
-                "Spotify web session expired — click Sign in with Spotify Web to refresh.",
+                "Spotify web session expired — click Sign in with Spotify Web in Settings to refresh.",
             ));
         };
-        let (access_token, web_cid, expires_at_ms) =
+        let (access_token, web_cid_or_ct, expires_at_ms) =
             fetch_spotify_web_token_from_sp_dc(client, sp_dc).await?;
         session.access_token = access_token;
         session.expires_at_ms = expires_at_ms;
-        if let Some(cid) = web_cid.as_deref() {
-            if let Some(ct) = fetch_spotify_client_token(client, cid).await {
+        if let Some(val) = web_cid_or_ct.as_deref() {
+            if let Some(ct) = val.strip_prefix("ct:") {
+                if !ct.is_empty() {
+                    session.client_token = Some(ct.to_string());
+                }
+            } else if let Some(ct) = fetch_spotify_client_token(client, val).await {
                 session.client_token = Some(ct);
             }
         }
@@ -1825,21 +2504,36 @@ async fn fetch_spotify_web_token_from_sp_dc(
     client: &reqwest::Client,
     sp_dc: &str,
 ) -> Result<(String, Option<String>, u64), String> {
-    let html = client
+    let http_err = match client
         .get("https://open.spotify.com/")
         .header("User-Agent", BROWSER_UA)
         .header("Cookie", format!("sp_dc={sp_dc}"))
-        .timeout(Duration::from_secs(14))
+        .timeout(Duration::from_secs(12))
         .send()
         .await
-        .map_err(|e| format!("Failed connecting to open.spotify.com: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("open.spotify.com HTTP error: {e}"))?
-        .text()
-        .await
-        .map_err(|e| format!("Failed reading open.spotify.com response: {e}"))?;
+    {
+        Ok(resp) if resp.status().is_success() => match resp.text().await {
+            Ok(html) => match parse_spotify_web_session_html(&html) {
+                Ok(tok) => return Ok(tok),
+                Err(e) => e,
+            },
+            Err(e) => format!("Failed reading open.spotify.com response: {e}"),
+        },
+        Ok(resp) => format!("open.spotify.com HTTP {}", resp.status()),
+        Err(e) => format!("Failed connecting to open.spotify.com: {e}"),
+    };
 
-    parse_spotify_web_session_html(&html)
+    // Spotify now omits the legacy `<script id="session">` block from initial HTML.
+    // Fallback to a silent hidden WebView2 refresh using the live web player session.
+    if let Some(refresher) = SPOTIFY_WEB_REFRESHER.get() {
+        let (access_token, client_token, expires_at_ms) = refresher(sp_dc.to_string()).await?;
+        let packed_ct = client_token
+            .filter(|s| !s.trim().is_empty())
+            .map(|ct| format!("ct:{ct}"));
+        return Ok((access_token, packed_ct, expires_at_ms));
+    }
+
+    Err(http_err)
 }
 
 async fn fetch_spotify_client_token(client: &reqwest::Client, client_id: &str) -> Option<String> {
@@ -1912,6 +2606,409 @@ async fn spotify_get_json(
     resp.json::<Value>()
         .await
         .map_err(|e| format!("Spotify JSON parse failed: {e}"))
+}
+
+async fn spotify_write_json(
+    client: &reqwest::Client,
+    session: &SpotifySession,
+    method: reqwest::Method,
+    url: &str,
+    body: &Value,
+) -> Result<Value, String> {
+    let mut req = client
+        .request(method, url)
+        .bearer_auth(&session.access_token)
+        .json(body)
+        .timeout(Duration::from_secs(12));
+    if session.auth_mode == "web" {
+        req = req
+            .header("User-Agent", BROWSER_UA)
+            .header("Origin", "https://open.spotify.com")
+            .header("Referer", "https://open.spotify.com/")
+            .header("App-Platform", "WebPlayer");
+        if let Some(ref ct) = session.client_token {
+            req = req.header("client-token", ct);
+        }
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("Spotify API request failed: {e}"))?;
+
+    if !resp.status().is_success() {
+        let code = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("Spotify API HTTP {code}: {text}"));
+    }
+
+    let raw = resp.text().await.unwrap_or_default();
+    if raw.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_str::<Value>(&raw)
+        .map_err(|e| format!("Spotify JSON parse failed: {e}"))
+}
+
+async fn spclient_post_json(
+    client: &reqwest::Client,
+    session: &SpotifySession,
+    url: &str,
+    body: &Value,
+) -> Result<Value, String> {
+    let mut req = client
+        .post(url)
+        .bearer_auth(&session.access_token)
+        .header("User-Agent", BROWSER_UA)
+        .header("Origin", "https://open.spotify.com")
+        .header("Referer", "https://open.spotify.com/")
+        .header("App-Platform", "WebPlayer")
+        .header("Accept", "application/json")
+        .json(body)
+        .timeout(Duration::from_secs(12));
+    if let Some(ref ct) = session.client_token {
+        req = req.header("client-token", ct);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("Spotify Web client request failed: {e}"))?;
+    if !resp.status().is_success() {
+        let code = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("Spotify Web client HTTP {code}: {text}"));
+    }
+    let raw = resp.text().await.unwrap_or_default();
+    if raw.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_str::<Value>(&raw)
+        .map_err(|e| format!("Spotify Web client JSON parse failed: {e}"))
+}
+
+pub fn parse_spclient_playlist_id(root: &Value) -> Option<String> {
+    let uri = root.get("uri").and_then(|u| u.as_str())?;
+    uri.strip_prefix("spotify:playlist:")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+async fn spclient_get_json(
+    client: &reqwest::Client,
+    session: &SpotifySession,
+    url: &str,
+) -> Result<Value, String> {
+    let mut req = client
+        .get(url)
+        .bearer_auth(&session.access_token)
+        .header("User-Agent", BROWSER_UA)
+        .header("Origin", "https://open.spotify.com")
+        .header("Referer", "https://open.spotify.com/")
+        .header("App-Platform", "WebPlayer")
+        .header("Accept", "application/json")
+        .timeout(Duration::from_secs(12));
+    if let Some(ref ct) = session.client_token {
+        req = req.header("client-token", ct);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("Spotify Web client request failed: {e}"))?;
+    if !resp.status().is_success() {
+        let code = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("Spotify Web client HTTP {code}: {text}"));
+    }
+    resp.json::<Value>()
+        .await
+        .map_err(|e| format!("Spotify Web client JSON parse failed: {e}"))
+}
+
+fn clean_spotify_username_candidate(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim().trim_start_matches('@').trim();
+    if s.is_empty() || s.contains(' ') {
+        return None;
+    }
+    if matches!(
+        s,
+        "Web Session" | "Cookie Session" | "Web API Restricted" | "Spotify"
+    ) {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+async fn spclient_resolve_username(
+    client: &reqwest::Client,
+    session: &SpotifySession,
+    playlist_id: &str,
+) -> Result<String, String> {
+    if let Some(u) = clean_spotify_username_candidate(session.handle.as_deref()) {
+        return Ok(u);
+    }
+
+    // 1. Read canonical ownerUsername directly from the newly created playlist metadata
+    let pl_url = format!(
+        "https://spclient.wg.spotify.com/playlist/v2/playlist/{}",
+        url_encode(playlist_id)
+    );
+    if let Ok(pl_json) = spclient_get_json(client, session, &pl_url).await {
+        let owner = pl_json
+            .get("ownerUsername")
+            .and_then(|v| v.as_str())
+            .or_else(|| pl_json.pointer("/attributes/ownerUsername").and_then(|v| v.as_str()));
+        if let Some(u) = clean_spotify_username_candidate(owner) {
+            return Ok(u);
+        }
+    }
+
+    // 2. Fallback: identity profile endpoint
+    if let Ok(prof) = spclient_get_json(
+        client,
+        session,
+        "https://spclient.wg.spotify.com/identity/v3/user/profile",
+    )
+    .await
+    {
+        let u = prof
+            .get("username")
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                prof.get("uri")
+                    .and_then(|v| v.as_str())
+                    .and_then(|uri| uri.strip_prefix("spotify:user:"))
+            });
+        if let Some(clean) = clean_spotify_username_candidate(u) {
+            return Ok(clean);
+        }
+    }
+
+    // 3. Last resort: display_name if single handle token
+    clean_spotify_username_candidate(session.display_name.as_deref()).ok_or_else(|| {
+        String::from(
+            "Playlist created on Spotify, but Sonido could not resolve your Spotify username to pin it to your Library.",
+        )
+    })
+}
+
+async fn spclient_link_to_rootlist(
+    client: &reqwest::Client,
+    session: &SpotifySession,
+    username: &str,
+    playlist_id: &str,
+) -> Result<(), String> {
+    let url = format!(
+        "https://spclient.wg.spotify.com/playlist/v2/user/{}/rootlist/changes",
+        url_encode(username)
+    );
+    let body = json!({
+        "deltas": [{
+            "ops": [{
+                "kind": "ADD",
+                "add": {
+                    "items": [{ "uri": format!("spotify:playlist:{playlist_id}") }],
+                    "addFirst": true
+                }
+            }],
+            "info": { "source": { "client": "WEBPLAYER" } }
+        }]
+    });
+    spclient_post_json(client, session, &url, &body).await?;
+    Ok(())
+}
+
+async fn spclient_create_playlist(
+    client: &reqwest::Client,
+    session: &SpotifySession,
+    title: &str,
+    description: &str,
+) -> Result<String, String> {
+    let body = json!({
+        "ops": [{
+            "kind": "UPDATE_LIST_ATTRIBUTES",
+            "updateListAttributes": {
+                "newAttributes": {
+                    "values": {
+                        "name": title,
+                        "description": description
+                    }
+                }
+            }
+        }]
+    });
+    let resp = spclient_post_json(
+        client,
+        session,
+        "https://spclient.wg.spotify.com/playlist/v2/playlist",
+        &body,
+    )
+    .await?;
+    let playlist_id = parse_spclient_playlist_id(&resp)
+        .ok_or_else(|| String::from("Spotify Web client did not return the created playlist URI."))?;
+
+    // Pin the newly created playlist into the user's Spotify rootlist so it immediately appears
+    // in the Spotify desktop app, web player sidebar, and mobile app.
+    let username = spclient_resolve_username(client, session, &playlist_id).await?;
+    spclient_link_to_rootlist(client, session, &username, &playlist_id).await?;
+    Ok(playlist_id)
+}
+
+async fn spclient_add_track_to_playlist(
+    client: &reqwest::Client,
+    session: &SpotifySession,
+    playlist_id: &str,
+    track_id: &str,
+) -> Result<(), String> {
+    let url = format!(
+        "https://spclient.wg.spotify.com/playlist/v2/playlist/{}/changes",
+        url_encode(playlist_id)
+    );
+    let body = json!({
+        "deltas": [{
+            "ops": [{
+                "kind": "ADD",
+                "add": {
+                    "items": [{ "uri": format!("spotify:track:{track_id}") }],
+                    "addLast": true
+                }
+            }],
+            "info": { "source": { "client": "WEBPLAYER" } }
+        }]
+    });
+    spclient_post_json(client, session, &url, &body).await?;
+    Ok(())
+}
+
+async fn spclient_remove_track_from_playlist(
+    client: &reqwest::Client,
+    session: &SpotifySession,
+    playlist_id: &str,
+    track_id: &str,
+) -> Result<(), String> {
+    let url = format!(
+        "https://spclient.wg.spotify.com/playlist/v2/playlist/{}/changes",
+        url_encode(playlist_id)
+    );
+    let body = json!({
+        "deltas": [{
+            "ops": [{
+                "kind": "REM",
+                "rem": {
+                    "items": [{ "uri": format!("spotify:track:{track_id}") }],
+                    "itemsAsKey": true
+                }
+            }],
+            "info": { "source": { "client": "WEBPLAYER" } }
+        }]
+    });
+    spclient_post_json(client, session, &url, &body).await?;
+    Ok(())
+}
+
+fn format_spotify_write_error(raw: &str) -> String {
+    let low = raw.to_ascii_lowercase();
+    if raw.contains("403") && low.contains("scope") {
+        return String::from(
+            "Spotify permission missing for playlist edits. Reconnect Spotify in Settings once to grant playlist-modify access.",
+        );
+    }
+    if raw.contains("403") {
+        return String::from(
+            "Spotify rejected this playlist edit (HTTP 403). Make sure you own this playlist and reconnect Spotify in Settings if using OAuth.",
+        );
+    }
+    if raw.contains("429") {
+        return String::from(
+            "Spotify rate-limited api.spotify.com (HTTP 429). Please wait a moment and try again.",
+        );
+    }
+    format_spotify_api_error(raw)
+}
+
+pub fn parse_spotify_single_playlist_json(item: &Value) -> Option<PlaylistSummary> {
+    let id = item.get("id").and_then(|x| x.as_str())?;
+    if id.is_empty() {
+        return None;
+    }
+    let title = item
+        .get("name")
+        .and_then(|x| x.as_str())
+        .unwrap_or("Playlist")
+        .to_string();
+    let owner = item
+        .get("owner")
+        .and_then(|o| o.get("display_name"))
+        .and_then(|x| x.as_str())
+        .map(|s| format!("by {s}"))
+        .or_else(|| Some(String::from("Spotify")));
+    let cover_url = item
+        .get("images")
+        .and_then(|x| x.as_array())
+        .and_then(|arr| {
+            arr.iter()
+                .max_by_key(|img| img.get("width").and_then(|w| w.as_u64()).unwrap_or(0))
+                .or_else(|| arr.first())
+        })
+        .and_then(|img| img.get("url"))
+        .and_then(|u| u.as_str())
+        .map(upgrade_artwork_url);
+    let track_count = item
+        .get("tracks")
+        .and_then(|t| t.get("total"))
+        .and_then(|n| n.as_u64())
+        .unwrap_or(0) as usize;
+    Some(PlaylistSummary {
+        id: id.to_string(),
+        provider: String::from("spotify"),
+        title,
+        subtitle: owner,
+        cover_url,
+        track_count,
+        is_liked_songs: false,
+    })
+}
+
+pub fn parse_ytm_create_playlist_id(root: &Value) -> Option<String> {
+    root.get("playlistId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+pub fn find_ytm_set_video_id(root: &Value, target_video_id: &str) -> Option<String> {
+    match root {
+        Value::Object(map) => {
+            if let Some(item) = map.get("musicResponsiveListItemRenderer") {
+                let vid = item
+                    .pointer("/playlistItemData/videoId")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| {
+                        item.pointer("/overlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint/watchEndpoint/videoId")
+                            .and_then(|v| v.as_str())
+                    });
+                let set_vid = item
+                    .pointer("/playlistItemData/playlistSetVideoId")
+                    .and_then(|v| v.as_str());
+                if vid == Some(target_video_id) {
+                    if let Some(s) = set_vid.filter(|s| !s.is_empty()) {
+                        return Some(s.to_string());
+                    }
+                }
+            }
+            for val in map.values() {
+                if let Some(found) = find_ytm_set_video_id(val, target_video_id) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => arr
+            .iter()
+            .find_map(|val| find_ytm_set_video_id(val, target_video_id)),
+        _ => None,
+    }
 }
 
 async fn fetch_spotify_profile(
@@ -2029,7 +3126,7 @@ async fn fetch_spotify_playlist_tracks(
         Some(String::from("https://api.spotify.com/v1/me/tracks?limit=50"))
     } else {
         Some(format!(
-            "https://api.spotify.com/v1/playlists/{}/tracks?limit=100",
+            "https://api.spotify.com/v1/playlists/{}/items?limit=100",
             url_encode(playlist_id)
         ))
     };
@@ -2037,7 +3134,14 @@ async fn fetch_spotify_playlist_tracks(
     // Paginate up to 100 pages (10,000 tracks for playlists / 5,000 for Liked Songs)
     for _ in 0..100 {
         let Some(url) = next_url.take() else { break };
-        let v = spotify_get_json(client, session, &url).await?;
+        let v = match spotify_get_json(client, session, &url).await {
+            Ok(data) => data,
+            Err(e) if (e.contains("404") || e.contains("405")) && url.contains("/items?") => {
+                let fallback = url.replace("/items?", "/tracks?");
+                spotify_get_json(client, session, &fallback).await?
+            }
+            Err(e) => return Err(e),
+        };
         if let Some(items) = v.get("items").and_then(|i| i.as_array()) {
             for item in items {
                 if let Some(track_val) = item.get("track").or_else(|| item.get("item")) {
@@ -2205,6 +3309,8 @@ async fn ytm_auth_post(
         .header("Origin", YTM_ORIGIN)
         .header("Referer", "https://music.youtube.com/")
         .header("X-Origin", YTM_ORIGIN)
+        .header("X-YouTube-Client-Name", "67")
+        .header("X-YouTube-Client-Version", YTM_CLIENT_VERSION)
         .header("X-Goog-AuthUser", "0")
         .header("Cookie", cookie_header)
         .header("Authorization", auth)
@@ -2215,7 +3321,14 @@ async fn ytm_auth_post(
         .map_err(|e| format!("YouTube Music request failed: {e}"))?;
 
     if !resp.status().is_success() {
-        return Err(format!("YouTube Music HTTP {}", resp.status()));
+        let code = resp.status();
+        let err_body = resp.text().await.unwrap_or_default();
+        let snippet: String = err_body.chars().take(180).collect();
+        return Err(if snippet.trim().is_empty() {
+            format!("YouTube Music HTTP {code}")
+        } else {
+            format!("YouTube Music HTTP {code}: {}", snippet.trim())
+        });
     }
 
     resp.json::<Value>()
@@ -2438,6 +3551,11 @@ fn parse_ytm_two_row_playlist(r: &Value) -> Option<PlaylistSummary> {
     }
     let subtitle = r.get("subtitle").and_then(extract_runs_text);
     let cover_url = extract_best_thumbnail(r.get("thumbnailRenderer"));
+    let is_liked = browse_id == "VLLM"
+        || browse_id == "LM"
+        || browse_id == "FEmusic_liked_videos"
+        || title.eq_ignore_ascii_case("Liked Music")
+        || title.eq_ignore_ascii_case("Liked Songs");
     Some(PlaylistSummary {
         id: browse_id.to_string(),
         provider: String::from("ytm"),
@@ -2445,7 +3563,7 @@ fn parse_ytm_two_row_playlist(r: &Value) -> Option<PlaylistSummary> {
         subtitle,
         cover_url,
         track_count: 0,
-        is_liked_songs: browse_id == "VLLM" || browse_id == "FEmusic_liked_videos",
+        is_liked_songs: is_liked,
     })
 }
 
@@ -2470,6 +3588,11 @@ fn parse_ytm_list_playlist(r: &Value) -> Option<PlaylistSummary> {
         .and_then(|x| x.get("text"))
         .and_then(extract_runs_text);
     let cover_url = extract_best_thumbnail(r.get("thumbnail"));
+    let is_liked = browse_id == "VLLM"
+        || browse_id == "LM"
+        || browse_id == "FEmusic_liked_videos"
+        || title.eq_ignore_ascii_case("Liked Music")
+        || title.eq_ignore_ascii_case("Liked Songs");
     Some(PlaylistSummary {
         id: browse_id.to_string(),
         provider: String::from("ytm"),
@@ -2477,7 +3600,7 @@ fn parse_ytm_list_playlist(r: &Value) -> Option<PlaylistSummary> {
         subtitle,
         cover_url,
         track_count: 0,
-        is_liked_songs: browse_id == "VLLM" || browse_id == "FEmusic_liked_videos",
+        is_liked_songs: is_liked,
     })
 }
 
@@ -3997,5 +5120,55 @@ mod tests {
         let tracks = parse_ytm_next_radio_tracks(&radio);
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].source_id.as_deref(), Some("atv123"));
+    }
+
+    #[test]
+    fn parses_playlist_create_and_set_video_id_helpers() {
+        let created_ytm = json!({ "playlistId": "PLabc123456" });
+        assert_eq!(
+            parse_ytm_create_playlist_id(&created_ytm).as_deref(),
+            Some("PLabc123456")
+        );
+
+        let browse = json!({
+            "contents": [{
+                "musicResponsiveListItemRenderer": {
+                    "playlistItemData": {
+                        "videoId": "vidXYZ",
+                        "playlistSetVideoId": "SET999"
+                    }
+                }
+            }]
+        });
+        assert_eq!(
+            find_ytm_set_video_id(&browse, "vidXYZ").as_deref(),
+            Some("SET999")
+        );
+        assert_eq!(find_ytm_set_video_id(&browse, "missing"), None);
+
+        let created_sp = json!({
+            "id": "spPl123",
+            "name": "Road Trip",
+            "owner": { "display_name": "Kushal" },
+            "images": [{ "url": "https://i.scdn.co/img.jpg", "width": 640 }],
+            "tracks": { "total": 4 }
+        });
+        let summary = parse_spotify_single_playlist_json(&created_sp).unwrap();
+        assert_eq!(summary.id, "spPl123");
+        assert_eq!(summary.provider, "spotify");
+        assert_eq!(summary.title, "Road Trip");
+        assert_eq!(summary.track_count, 4);
+
+        let sp_uri = json!({ "uri": "spotify:playlist:37i9dQZF1DXcBWIGoYBM5M" });
+        assert_eq!(
+            parse_spclient_playlist_id(&sp_uri).as_deref(),
+            Some("37i9dQZF1DXcBWIGoYBM5M")
+        );
+        assert_eq!(
+            clean_spotify_username_candidate(Some("@theogshinigami")).as_deref(),
+            Some("theogshinigami")
+        );
+        assert_eq!(clean_spotify_username_candidate(Some("Web Session")), None);
+        assert_eq!(clean_spotify_username_candidate(Some("First Last")), None);
     }
 }
